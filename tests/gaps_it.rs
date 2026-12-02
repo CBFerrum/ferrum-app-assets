@@ -198,6 +198,11 @@ fn figures(x: &Doc, book: Option<Uuid>) -> [Decimal; 4] {
     }
 }
 
+/// A role of the test's own that reads every asset without its location or custodian.
+const AUDIT: &str = "package: assets_audit\nversion: 0.1.0\ndepends: [assets]\nroles:\n  - name: Asset Auditor\n    permissions:\n      \
+- {entity: Asset, read: true, hide: [location, custodian]}\n      - {entity: AssetCategory, read: true}\n      - {entity: Location, read: true}\n      \
+- {entity: FinanceBook, read: true}\n      - {entity: Company, read: true}\n";
+
 struct Setup {
     company: Uuid,
     category: Uuid,
@@ -222,6 +227,7 @@ async fn scenario() {
     packages.extend(ferrum_ops::packages().expect("ops"));
     packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
     packages.extend(ferrum_app_assets::packages().expect("app packages"));
+    packages.push(ferrum_meta::catalog::load_package_files(&[("package.yaml".to_string(), AUDIT.to_string())].into()).expect("the test's role"));
     let catalog = Catalog::from_packages(packages).expect("catalog");
     let mut hooks = HookRegistry::default();
     ferrum_domain::register(&mut hooks);
@@ -321,6 +327,9 @@ async fn scenario() {
     labour_alone_posts_nothing(&t, &s, &tr).await;
     downtime_is_kept(&t, &s, &tr).await;
     erasure_finds_a_technician(&t).await;
+    let auditor = auditor(&t).await;
+    a_report_refuses_grouping_by_a_field_the_caller_cannot_read(&t, &s, &auditor).await;
+    a_report_leaves_out_columns_the_caller_cannot_read(&t, &s, &auditor).await;
 }
 
 /// An asset already in the books, from `json` over the setup's defaults.
@@ -1451,4 +1460,41 @@ async fn erasure_finds_a_technician(t: &T) {
     let repairs: Vec<&Value> = found["records"].as_array().unwrap().iter().filter(|r| r["entity"] == json!("AssetRepair")).collect();
     assert!(!repairs.is_empty(), "the repairs they worked on: {}", found["records"]);
     assert!(repairs.iter().all(|r| r["retained_because"] == json!("Maintenance and cost records")), "kept as cost records");
+}
+
+async fn auditor(t: &T) -> Ctx {
+    t.k.install_packages(t.tenant, &["assets_audit".to_string()]).await.expect("the test's role");
+    t.user("auditor@acme.test", "Asset Auditor").await
+}
+
+async fn register(t: &T, ctx: &Ctx, s: &Setup, pairs: &[(&str, &str)]) -> Result<Value, Error> {
+    let mut p: HashMap<String, String> =
+        [("company".to_string(), s.company.to_string()), ("as_of".to_string(), "2026-03-31".to_string())].into_iter().collect();
+    p.extend(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+    ferrum_domain::reports::run(&t.k, ctx, "fixed_asset_register", &p).await
+}
+
+/// Where an asset is, hidden from the auditor, is neither grouped nor filtered by for them.
+async fn a_report_refuses_grouping_by_a_field_the_caller_cannot_read(t: &T, s: &Setup, auditor: &Ctx) {
+    let location = s.location.to_string();
+    for pairs in [vec![("group_by", "Location")], vec![("location", location.as_str())]] {
+        let r = register(t, auditor, s, &pairs).await;
+        assert!(matches!(r, Err(Error::Forbidden(_))), "{pairs:?} for a caller who cannot read it: {r:?}");
+        register(t, &t.admin, s, &pairs).await.unwrap_or_else(|e| panic!("{pairs:?} for the manager: {e:?}"));
+    }
+    register(t, auditor, s, &[("group_by", "Asset Category")]).await.expect("a readable grouping");
+}
+
+async fn a_report_leaves_out_columns_the_caller_cannot_read(t: &T, s: &Setup, auditor: &Ctx) {
+    let names = |r: &Value| r["columns"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let theirs = register(t, auditor, s, &[]).await.expect("the register");
+    assert!(
+        !names(&theirs).contains(&"location".to_string())
+            && !names(&theirs).contains(&"custodian".to_string())
+            && names(&theirs).contains(&"asset_name".to_string()),
+        "{theirs}"
+    );
+    assert!(theirs["rows"].as_array().unwrap().iter().all(|r| r.get("location").is_none() && r.get("custodian").is_none()), "no value of a column left out");
+    let mine = register(t, &t.admin, s, &[]).await.expect("the register");
+    assert!(names(&mine).contains(&"location".to_string()) && names(&mine).contains(&"custodian".to_string()), "{mine}");
 }
