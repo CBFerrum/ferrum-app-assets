@@ -194,6 +194,7 @@ export function Depreciation({ asset, today, money }: { asset: Asset; today: str
   const next = waiting[0];
   const stuck = waiting.filter((p) => p.kind === "failed" || p.kind === "due");
   const last = points.filter((p) => p.booked && p.kind === "booked").at(-1);
+  const byUse = points.some((p) => p.units);
 
   return (
     <div className="stack ast-depr">
@@ -223,6 +224,11 @@ export function Depreciation({ asset, today, money }: { asset: Asset; today: str
             <tr>
               <th scope="col">{tr("Date")}</th>
               <th scope="col">{tr("What")}</th>
+              {byUse && (
+                <th scope="col" className="num">
+                  {tr("Units")}
+                </th>
+              )}
               <th scope="col" className="num">
                 {tr("Change")}
               </th>
@@ -247,6 +253,7 @@ export function Depreciation({ asset, today, money }: { asset: Asset; today: str
                   )}
                   {pt.error && <div className="ast-reason">{isolate(pt.error)}</div>}
                 </td>
+                {byUse && <td className="num">{pt.units ? isolate(pt.units) : ""}</td>}
                 <td className="num">{pt.kind === "start" ? "" : money(pt.change)}</td>
                 <td className="num">{isolate(money(pt.value))}</td>
               </tr>
