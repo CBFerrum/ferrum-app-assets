@@ -221,14 +221,6 @@ async fn scenario() {
 async fn a_request_opens_its_repair(k: &Arc<Kernel>, admin: &Ctx, tech: &Ctx, reader: &Ctx) {
     let inr = k.list(admin, "Currency", &ListQuery { filters: parse_filters(&json!({"code": "INR"})).unwrap(), ..Default::default() }).await.unwrap().rows;
     let company = uid(&k.insert(admin, "Company", obj(json!({"company_name": "Mill Co", "abbr": "MC", "default_currency": inr[0]["id"]}))).await.unwrap());
-    // A repair's number names the fiscal year of its failure date.
-    k.insert(
-        admin,
-        "FiscalYear",
-        obj(json!({"year_name": "MC 2026-27", "company": company.to_string(), "start_date": "2026-04-01", "end_date": "2027-03-31"})),
-    )
-    .await
-    .unwrap();
     let find = async |entity: &str, filters: Value| {
         k.list(admin, entity, &ListQuery { filters: parse_filters(&filters).unwrap(), ..Default::default() }).await.unwrap().rows.remove(0)
     };
