@@ -200,9 +200,29 @@ async fn replan(hc: &mut HookCtx<'_>, current: &mut Doc, book: Book, change: Dec
 
 pub struct RepairHook;
 
-/// A completed repair whose cost (with the parts it used: `parts`) goes into the asset.
+/// What a repair cost: its own cost, the parts it used (`parts`) and its labour. One figure, the
+/// one the asset's cost and the register count.
+fn repair_total(doc: &Doc, parts: Decimal) -> Decimal {
+    d(doc, "repair_cost") + parts + d(doc, "labour_cost")
+}
+
+/// A completed repair whose cost (with the parts it used: `parts`, and its labour) goes into the asset.
 fn capitalized(doc: &Doc, parts: Decimal) -> bool {
-    s(doc, "repair_status") == Some("Completed") && b(doc, "capitalize_repair_cost") && d(doc, "repair_cost") + parts > Decimal::ZERO
+    s(doc, "repair_status") == Some("Completed") && b(doc, "capitalize_repair_cost") && repair_total(doc, parts) > Decimal::ZERO
+}
+
+/// Hours between two moments of a datetime field, to two places (`None` when either is empty).
+fn hours_between(doc: &Doc, from: &str, to: &str) -> Option<Decimal> {
+    let at = |f: &str| {
+        let v = s(doc, f)?;
+        chrono::DateTime::parse_from_rfc3339(v)
+            .map(|t| t.naive_utc())
+            .ok()
+            .or_else(|| chrono::NaiveDateTime::parse_from_str(&v[..v.len().min(19)], "%Y-%m-%dT%H:%M:%S").ok())
+            .or_else(|| chrono::NaiveDateTime::parse_from_str(&v[..v.len().min(19)], "%Y-%m-%d %H:%M:%S").ok())
+    };
+    let minutes = (at(to)? - at(from)?).num_minutes();
+    Some(crate::schedule::round(Decimal::from(minutes) / Decimal::from(60), 2))
 }
 
 /// Takes a repair's parts from stock in one material issue on its completion date, booked to the
@@ -237,7 +257,7 @@ async fn issue_parts(hc: &mut HookCtx<'_>, doc: &Doc) -> Result<Decimal> {
         v.insert("stock_entry".into(), json!(se.to_string()));
     }
     v.insert("parts_cost".into(), money(total));
-    v.insert("total_repair_cost".into(), money(d(doc, "repair_cost") + total));
+    v.insert("total_repair_cost".into(), money(repair_total(doc, total)));
     hc.kernel.set_values_tx(&sys(hc.ctx), hc.tx, "AssetRepair", me, v).await?;
     Ok(total)
 }
@@ -248,7 +268,17 @@ impl DocHook for RepairHook {
         if doc.get("docstatus").and_then(Value::as_i64).unwrap_or(0) != 0 {
             return Ok(());
         }
-        follow_asset(hc, doc).await?;
+        let current = follow_asset(hc, doc).await?;
+        // Each labour row at its hours times its rate, to the company's cent; the rollup totals them.
+        if let Some(cid) = current.as_ref().and_then(|a| id(a, "company")) {
+            let co = company(hc.kernel, hc.ctx, hc.tx, cid).await?;
+            let mut labour = rows(doc, "labour");
+            for r in labour.iter_mut() {
+                set(r, "amount", money(crate::schedule::round(d(r, "hours") * d(r, "hourly_rate"), co.precision)));
+            }
+            set(doc, "labour", Value::Array(labour.into_iter().map(Value::Object).collect()));
+        }
+        set(doc, "downtime_hours", json!(hours_between(doc, "downtime_start", "downtime_end").map(|h| h.to_string())));
         if b(doc, "capitalize_repair_cost")
             && id(doc, "expense_account").is_none()
             && let Some(pi) = id(doc, "purchase_invoice")
@@ -277,6 +307,18 @@ impl DocHook for RepairHook {
         }
         let co = company(hc.kernel, hc.ctx, hc.tx, id(&current, "company").unwrap_or_default()).await?;
         check_places(doc, "repair_cost", co.precision)?;
+        let mut errors = Vec::new();
+        for (i, r) in rows(doc, "labour").iter().enumerate() {
+            if d(r, "hourly_rate").normalize().scale() > co.precision {
+                errors.push(FieldError::new("hourly_rate", "has more decimal places than the currency").in_row("labour", i));
+            }
+            if day(r, "work_date").is_some_and(|w| w > today) {
+                errors.push(FieldError::new("work_date", "cannot be in the future").in_row("labour", i));
+            }
+        }
+        if !errors.is_empty() {
+            return Err(Error::Validation(errors));
+        }
         if b(doc, "capitalize_repair_cost")
             && let Some(acc) = id(doc, "expense_account")
         {
@@ -327,7 +369,7 @@ impl DocHook for RepairHook {
         in_service(&current)?;
         let co = company(hc.kernel, hc.ctx, hc.tx, id(&current, "company").unwrap_or_default()).await?;
         asset::book_until(hc.kernel, hc.ctx, hc.tx, &mut current, on).await?;
-        let cost = d(doc, "repair_cost") + parts;
+        let cost = repair_total(doc, parts);
         let other = id(doc, "expense_account").ok_or_else(|| Error::field("expense_account", "is required"))?;
         post_change(hc, doc, &current, on, cost, other, format!("Capitalized repair of {}", named(&current)), None).await?;
         asset::extend_life(&mut current, crate::int(doc, "increase_in_asset_life"))?;
@@ -359,7 +401,7 @@ impl DocHook for RepairHook {
         let co = company(hc.kernel, hc.ctx, hc.tx, id(&current, "company").unwrap_or_default()).await?;
         ledger::reverse(hc.tx, hc.ctx, "AssetRepair", me, hc.ctx.today(), co.precision).await?;
         asset::extend_life(&mut current, -crate::int(doc, "increase_in_asset_life"))?;
-        asset::replan(hc.tx, hc.ctx, &mut current, -(d(doc, "repair_cost") + d(doc, "parts_cost")), co.precision).await?;
+        asset::replan(hc.tx, hc.ctx, &mut current, -repair_total(doc, d(doc, "parts_cost")), co.precision).await?;
         asset::save(hc.kernel, hc.ctx, hc.tx, current, &old, None).await?;
         Ok(())
     }

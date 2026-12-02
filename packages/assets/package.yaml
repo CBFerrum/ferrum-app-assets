@@ -104,6 +104,7 @@ roles:
 personal_data:
   - {entity: Asset, match: custodian, erase: [custodian]}
   - {entity: AssetMaintenanceLog, match: assigned_to, erase: [assigned_to]}
+  - {entity: AssetRepair, match: labour.technician, retain: "Maintenance and cost records"}
   - {entity: AssetVerification, match: verified_by, erase: [verified_by]}
 handover:
   - {entity: Asset, field: custodian, where: {status: [Draft, Submitted, Partially Depreciated, Fully Depreciated, In Maintenance, Out of Order]}}

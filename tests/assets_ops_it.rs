@@ -213,4 +213,68 @@ async fn scenario() {
     ferrum_app_assets::ops::watch(&k, tenant).await.unwrap();
     assert_eq!(count("Condition").await, 1, "sustained, once, while it is open");
     let _ = rule;
+    a_request_opens_its_repair(&k, &admin, &tech, &authority).await;
+}
+
+/// A request for an asset opens its repair: pending for the asset (out of order), the request points
+/// at it and is In Progress; once only; not without an asset; not for a person who only reads it.
+async fn a_request_opens_its_repair(k: &Arc<Kernel>, admin: &Ctx, tech: &Ctx, reader: &Ctx) {
+    let inr = k.list(admin, "Currency", &ListQuery { filters: parse_filters(&json!({"code": "INR"})).unwrap(), ..Default::default() }).await.unwrap().rows;
+    let company = uid(&k.insert(admin, "Company", obj(json!({"company_name": "Mill Co", "abbr": "MC", "default_currency": inr[0]["id"]}))).await.unwrap());
+    let find = async |entity: &str, filters: Value| {
+        k.list(admin, entity, &ListQuery { filters: parse_filters(&filters).unwrap(), ..Default::default() }).await.unwrap().rows.remove(0)
+    };
+    let plant = find("Account", json!({"account_name": "Plant and Machinery", "company": company.to_string()})).await;
+    let category = uid(&k
+        .insert(admin, "AssetCategory", obj(json!({"category_name": "Presses", "total_number_of_depreciations": 4, "accounts": [{"company": company.to_string(), "fixed_asset_account": plant["id"]}]})))
+        .await
+        .unwrap());
+    let group = find("ItemGroup", json!({"group_name": "Products"})).await;
+    let nos = find("Uom", json!({"uom_name": "Nos"})).await;
+    let item = uid(&k
+        .insert(
+            admin,
+            "Item",
+            obj(json!({"item_code": "PRESS", "item_name": "press", "item_group": group["id"], "stock_uom": nos["id"], "is_stock_item": false, "fa_is_fixed_asset": true,
+                       "fa_asset_category": category.to_string()})),
+        )
+        .await
+        .unwrap());
+    let location = uid(&k.insert(admin, "Location", obj(json!({"location_name": "Floor"}))).await.unwrap());
+    let asset = uid(&k
+        .insert(
+            admin,
+            "Asset",
+            obj(json!({"asset_name": "Press", "item": item.to_string(), "asset_category": category.to_string(), "company": company.to_string(), "location": location.to_string(),
+                       "is_existing_asset": true, "calculate_depreciation": false, "purchase_date": "2024-01-01", "gross_purchase_amount": "1000"})),
+        )
+        .await
+        .unwrap());
+    k.submit(admin, "Asset", asset, None).await.expect("in service");
+
+    let request = uid(&k.insert(tech, "MaintenanceRequest", obj(json!({"title": "Ram leaks", "asset": asset.to_string()}))).await.unwrap());
+    let opened = k.run_action(tech, "MaintenanceRequest", request, "open_repair", json!({})).await.expect("open a repair");
+    assert_eq!(opened["status"], json!("In Progress"));
+    let req = k.get(admin, "MaintenanceRequest", request, false).await.unwrap();
+    let repair: Uuid = req["repair"].as_str().expect("the request points at its repair").parse().unwrap();
+    let r = k.get(admin, "AssetRepair", repair, false).await.unwrap();
+    assert_eq!((r["asset"].clone(), r["repair_status"].clone(), r["description"].clone()), (json!(asset.to_string()), json!("Pending"), json!("Ram leaks")));
+    assert_eq!(k.get(admin, "Asset", asset, false).await.unwrap()["status"], json!("Out of Order"));
+    let again = k.run_action(tech, "MaintenanceRequest", request, "open_repair", json!({})).await;
+    assert!(again.is_err(), "one repair per request: {again:?}");
+    let bare = uid(&k.insert(tech, "MaintenanceRequest", obj(json!({"title": "Odd noise"}))).await.unwrap());
+    assert!(k.run_action(tech, "MaintenanceRequest", bare, "open_repair", json!({})).await.is_err(), "no asset, no repair");
+    let other = uid(&k.insert(tech, "MaintenanceRequest", obj(json!({"title": "Gauge stuck", "asset": asset.to_string()}))).await.unwrap());
+    let read_only = k.run_action(reader, "MaintenanceRequest", other, "open_repair", json!({})).await;
+    assert!(matches!(read_only, Err(Error::Forbidden(_))), "{read_only:?}");
+    let call = || ferrum_kernel::capability::Invocation::new("assets_ops.maintenance_request.open_repair", json!({"id": other.to_string()})).key("open-1");
+    let once = k.invoke(tech, call()).await.expect("through the gate");
+    let twice = k.invoke(tech, call()).await.expect("repeat");
+    assert!(!once.repeated && twice.repeated);
+    let repairs = k
+        .list(admin, "AssetRepair", &ListQuery { filters: parse_filters(&json!({"asset": asset.to_string()})).unwrap(), ..Default::default() })
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(repairs.len(), 2, "one for each request");
 }

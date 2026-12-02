@@ -316,6 +316,11 @@ async fn scenario() {
     cancelling_the_later_invoice_takes_it_back(&t, &s, boiler, later, &plan_before).await;
     what_is_refused_when_adding(&t, &s, &tr, &by).await;
     two_invoices_at_once(&t, &s, &by, boiler).await;
+    let fix = labour_is_costed_exactly(&t, &s, &tr).await;
+    a_capitalized_repair_carries_its_labour(&t, &s, fix).await;
+    labour_alone_posts_nothing(&t, &s, &tr).await;
+    downtime_is_kept(&t, &s, &tr).await;
+    erasure_finds_a_technician(&t).await;
 }
 
 /// An asset already in the books, from `json` over the setup's defaults.
@@ -1352,4 +1357,98 @@ async fn two_invoices_at_once(t: &T, s: &Setup, by: &Buying, boiler: Uuid) {
     let mine: Vec<Value> = rows(&x, "additional_purchases").iter().map(|r| r["purchase_invoice"].clone()).collect();
     assert!(mine.contains(&json!(one.to_string())) && mine.contains(&json!(two.to_string())), "{mine:?}");
     assert_eq!(unbooked(&x, None), dec(&x["value_after_depreciation"]) - dec(&x["salvage_value"]));
+}
+
+fn repair(asset: Uuid, expenses: Uuid, extra: Value) -> Value {
+    let mut v = json!({"asset": asset.to_string(), "failure_date": "2026-03-10", "description": "Spindle", "repair_status": "Completed", "completion_date": "2026-03-31",
+                       "expense_account": expenses.to_string(),
+                       "labour": [{"technician": "fixer@acme.test", "work_date": "2026-03-30", "hours": "2.5", "hourly_rate": "37.33"},
+                                  {"technician": "helper@acme.test", "work_date": "2026-03-31", "hours": "1", "hourly_rate": "56.67"}]});
+    for (k, x) in extra.as_object().unwrap() {
+        v[k] = x.clone();
+    }
+    v
+}
+
+/// 2.5 hours at 37.33 is 93.325, 93.33 to the cent; with an hour at 56.67, 150.00 of labour.
+async fn labour_is_costed_exactly(t: &T, s: &Setup, tr: &Trade) -> Uuid {
+    let grinder = machine(t, s, tr, "Grinder", json!({})).await;
+    let expenses = t.account(s.company, "Administrative Expenses").await;
+    let draft = t.insert("AssetRepair", repair(grinder, expenses, json!({"repair_cost": "500", "capitalize_repair_cost": true}))).await;
+    let labour: Vec<Decimal> = rows(&draft, "labour").iter().map(|r| dec(&r["amount"])).collect();
+    assert_eq!(labour, [n("93.33"), n("56.67")]);
+    assert_eq!(dec(&draft["labour_cost"]), n("150"));
+    let rate =
+        t.k.insert(
+            &t.admin,
+            "AssetRepair",
+            obj(repair(grinder, expenses, json!({"labour": [{"technician": "a@acme.test", "hours": "1", "hourly_rate": "1.001"}]}))),
+        )
+        .await;
+    assert!(matches!(rate, Err(ref e) if validation(e, "hourly_rate")), "{rate:?}");
+    let future = (chrono::Utc::now().date_naive() + chrono::Duration::days(3)).to_string();
+    let later = t
+        .k
+        .insert(&t.admin, "AssetRepair", obj(repair(grinder, expenses, json!({"labour": [{"technician": "a@acme.test", "work_date": future, "hours": "1"}]}))))
+        .await;
+    assert!(matches!(later, Err(ref e) if validation(e, "work_date")), "{later:?}");
+    uid(&draft)
+}
+
+/// 500 of cost and 150 of labour, capitalized: 650 into the grinder, by one entry; cancelled, all back.
+async fn a_capitalized_repair_carries_its_labour(t: &T, s: &Setup, fix: Uuid) {
+    let grinder = linked(&t.get("AssetRepair", fix).await, "asset");
+    let cost = dec(&t.get("Asset", grinder).await["total_asset_cost"]);
+    t.submit("AssetRepair", fix).await;
+    let done = t.get("AssetRepair", fix).await;
+    assert_eq!(dec(&done["total_repair_cost"]), n("650"), "cost, parts and labour");
+    let after = t.get("Asset", grinder).await;
+    assert_eq!(dec(&after["total_asset_cost"]), cost + n("650"));
+    assert_eq!(unbooked(&after, None), dec(&after["value_after_depreciation"]) - dec(&after["salvage_value"]));
+    let plant = t.account(s.company, "Plant and Machinery").await;
+    assert_eq!((t.gl_for(plant, &[fix]).await, t.postings(fix).await), (n("650"), 1));
+    let p: HashMap<String, String> =
+        [("company", s.company.to_string()), ("as_of", "2026-03-31".to_string())].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    let register = ferrum_domain::reports::run(&t.k, &t.admin, "fixed_asset_register", &p).await.expect("register");
+    let line = register["rows"].as_array().unwrap().iter().find(|r| r["asset_id"] == json!(grinder.to_string())).cloned().expect("listed");
+    assert_eq!(dec(&line["cost"]), cost + n("650"), "the register counts the same figure");
+    t.cancel("AssetRepair", fix).await;
+    assert_eq!(dec(&t.get("Asset", grinder).await["total_asset_cost"]), cost);
+    assert_eq!(t.gl_for(plant, &[fix]).await, Decimal::ZERO);
+}
+
+async fn labour_alone_posts_nothing(t: &T, s: &Setup, tr: &Trade) {
+    let lathe = machine(t, s, tr, "Small lathe", json!({})).await;
+    let expenses = t.account(s.company, "Administrative Expenses").await;
+    let fix = uid(&t.insert("AssetRepair", repair(lathe, expenses, json!({}))).await);
+    t.submit("AssetRepair", fix).await;
+    assert_eq!(dec(&t.get("AssetRepair", fix).await["total_repair_cost"]), n("150"));
+    assert_eq!(t.postings(fix).await, 0, "labour that is not capitalized posts nothing");
+}
+
+async fn downtime_is_kept(t: &T, s: &Setup, tr: &Trade) {
+    let press = machine(t, s, tr, "Small press", json!({})).await;
+    let expenses = t.account(s.company, "Administrative Expenses").await;
+    let down = t
+        .insert(
+            "AssetRepair",
+            repair(press, expenses, json!({"repair_status": "Pending", "downtime_start": "2026-03-10T08:00:00Z", "downtime_end": "2026-03-10T14:30:00Z"})),
+        )
+        .await;
+    assert_eq!(dec(&down["downtime_hours"]), n("6.5"));
+    let backwards =
+        t.k.insert(
+            &t.admin,
+            "AssetRepair",
+            obj(repair(press, expenses, json!({"repair_status": "Pending", "downtime_start": "2026-03-10T14:30:00Z", "downtime_end": "2026-03-10T08:00:00Z"}))),
+        )
+        .await;
+    assert!(matches!(backwards, Err(ref e) if validation(e, "back up before")), "{backwards:?}");
+}
+
+async fn erasure_finds_a_technician(t: &T) {
+    let found = t.k.personal_data(&t.admin, "fixer@acme.test").await.expect("personal data");
+    let repairs: Vec<&Value> = found["records"].as_array().unwrap().iter().filter(|r| r["entity"] == json!("AssetRepair")).collect();
+    assert!(!repairs.is_empty(), "the repairs they worked on: {}", found["records"]);
+    assert!(repairs.iter().all(|r| r["retained_because"] == json!("Maintenance and cost records")), "kept as cost records");
 }

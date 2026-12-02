@@ -197,7 +197,7 @@ fn row_day(r: &Doc) -> NaiveDate {
 /// finance book made alone.
 async fn changes(tx: &mut Tx, tenant: Uuid, asset: Uuid) -> Result<(Decimal, Decimal, HashMap<Uuid, Decimal>)> {
     let (repairs, adjustments): (Decimal, Decimal) = sqlx::query_as(
-        "select coalesce((select sum(repair_cost + coalesce(parts_cost, 0)) from e_asset_repair where tenant_id = $1 and asset = $2 and docstatus = 1 and capitalize_repair_cost), 0), \
+        "select coalesce((select sum(repair_cost + coalesce(parts_cost, 0) + coalesce(labour_cost, 0)) from e_asset_repair where tenant_id = $1 and asset = $2 and docstatus = 1 and capitalize_repair_cost), 0), \
          coalesce((select sum(difference_amount) from e_asset_value_adjustment where tenant_id = $1 and asset = $2 and docstatus = 1 and finance_book is null), 0)",
     )
     .bind(tenant)

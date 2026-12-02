@@ -66,6 +66,19 @@
     - {name: evidence, type: json, read_only: true, no_copy: true, description: "What triggered it"}
     - {name: rule, type: link, to: ConditionRule, read_only: true}
     - {name: meter, type: link, to: AssetMeter, read_only: true}
+    - {name: repair, type: link, to: AssetRepair, read_only: true, no_copy: true, in_list: true}
+  actions:
+    - name: open_repair
+      label: Open a Repair
+      permission: write
+      condition: "doc.asset != null && doc.repair == null && (doc.status == 'Open' || doc.status == 'In Progress')"
+      effects:
+        - {type: create_document, entity: AssetRepair, values: {asset: "doc.asset", failure_date: "today", description: "doc.title"}}
+        - {type: set_fields, values: {repair: "results[0].id", status: "'In Progress'"}}
+      contract:
+        effect: transactional_action
+        returns: {type: object, properties: {status: {type: string}, made: {type: array}}}
+        completion: "A pending repair exists for the request's asset, the request points at it and is In Progress; the asset is out of order until the repair is completed"
   list: {columns: [title, device, source, priority, status], sort: title asc}
 
 - name: EquipmentLockout
