@@ -669,7 +669,8 @@ pub(crate) async fn split(k: &Kernel, ctx: &Ctx, tx: &mut Tx, asset: Uuid, qty: 
     // The share of the documents that changed the value, and of what an earlier split carried.
     let common = part(repairs + adjustments + d(&doc, "carried_cost"));
     set(&mut new, "carried_cost", money(common));
-    set(&mut doc, "carried_cost", money(d(&doc, "carried_cost") - common));
+    let carried_before = d(&doc, "carried_cost");
+    set(&mut doc, "carried_cost", money(carried_before - common));
     // Units (usage, the estimate) are not money: their share to nine places, the rest kept.
     let share_units = |from: &mut Doc, to: &mut Doc, field: &str| {
         if from.get(field).is_some_and(|v| !v.is_null()) {
@@ -865,15 +866,16 @@ pub(crate) fn continued(a: &Doc, snapshot: &Value, disposal: Uuid, cost: Decimal
     (new, percents)
 }
 
-/// Refuses to undo a capitalized repair or value adjustment (`table`, row `document`) on `asset`
-/// once an asset split off after it carries its share: undone, the two would no longer add up.
-pub(crate) async fn refuse_if_shared(tx: &mut Tx, tenant: Uuid, asset: Uuid, table: &'static str, document: Uuid) -> Result<()> {
-    let part: Option<String> = sqlx::query_scalar(&format!(
+/// Refuses to undo a capitalized repair or value adjustment (`document`) on `asset` once an asset
+/// split off after it carries its share: undone, the two would no longer add up.
+pub(crate) async fn refuse_if_shared(tx: &mut Tx, tenant: Uuid, asset: Uuid, document: Uuid) -> Result<()> {
+    let part: Option<String> = sqlx::query_scalar(
         "select coalesce(s.number, s.id::text) from e_asset s where s.tenant_id = $1 and s.split_from = $2 \
-         and s.created_at > (select created_at from {table} where tenant_id = $1 and id = $3) \
+         and s.created_at > (select created_at from e_asset_value_adjustment where tenant_id = $1 and id = $3 \
+         union all select created_at from e_asset_repair where tenant_id = $1 and id = $3) \
          and (coalesce(s.carried_cost, 0) <> 0 or exists (select 1 from e_asset__finance_books fb where fb.tenant_id = s.tenant_id \
-         and fb.parent_id = s.id and coalesce(fb.carried_cost, 0) <> 0)) order by s.created_at limit 1"
-    ))
+         and fb.parent_id = s.id and coalesce(fb.carried_cost, 0) <> 0)) order by s.created_at limit 1",
+    )
     .bind(tenant)
     .bind(asset)
     .bind(document)

@@ -161,6 +161,9 @@ impl DocHook for AdjustmentHook {
     async fn before_cancel(&self, hc: &mut HookCtx<'_>, doc: &Doc) -> Result<()> {
         let current = get(hc.kernel, hc.ctx, hc.tx, "Asset", id(doc, "asset").unwrap_or_default()).await?;
         in_service(&current)?;
+        // Shared out by a later split first: no order of cancelling can take it back.
+        let (a, me) = (id(doc, "asset").unwrap_or_default(), id(doc, "id").unwrap_or_default());
+        asset::refuse_if_shared(hc.tx, hc.ctx.tenant, a, me).await?;
         let later: Option<String> = sqlx::query_scalar(
             "select coalesce(number, id::text) from e_asset_value_adjustment where tenant_id = $1 and asset = $2 and docstatus = 1 and id <> $3 \
              and (adjustment_date, created_at) > ($4::date, (select created_at from e_asset_value_adjustment where tenant_id = $1 and id = $3)) limit 1",
@@ -174,8 +177,7 @@ impl DocHook for AdjustmentHook {
         if let Some(n) = later {
             return Err(Error::invalid(format!("value adjustment {n} came after this one; cancel it first")));
         }
-        let (a, me) = (id(doc, "asset").unwrap_or_default(), id(doc, "id").unwrap_or_default());
-        asset::refuse_if_shared(hc.tx, hc.ctx.tenant, a, "e_asset_value_adjustment", me).await
+        Ok(())
     }
 
     async fn on_cancel(&self, hc: &mut HookCtx<'_>, doc: &Doc) -> Result<()> {
@@ -383,7 +385,7 @@ impl DocHook for RepairHook {
             let current = get(hc.kernel, hc.ctx, hc.tx, "Asset", id(doc, "asset").unwrap_or_default()).await?;
             in_service(&current)?;
             let (a, me) = (id(doc, "asset").unwrap_or_default(), id(doc, "id").unwrap_or_default());
-            asset::refuse_if_shared(hc.tx, hc.ctx.tenant, a, "e_asset_repair", me).await?;
+            asset::refuse_if_shared(hc.tx, hc.ctx.tenant, a, me).await?;
         }
         Ok(())
     }
