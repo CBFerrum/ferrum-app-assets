@@ -126,6 +126,75 @@ impl T {
     async fn upkeep(&self) {
         ferrum_app_assets::maintenance(&self.k, self.tenant).await.expect("asset upkeep");
     }
+    /// Each booked row of assets that share rows (one split off another keeps the rows booked before) was booked
+    /// by one entry, never two: the entries naming the assets are exactly the entries their rows hold.
+    async fn posted_once_together(&self, assets: &[Uuid]) {
+        let mut held = std::collections::HashSet::new();
+        let mut count = 0;
+        for a in assets {
+            let doc = self.get("Asset", *a).await;
+            for r in rows(&doc, "schedule").iter().chain(rows(&doc, "book_schedule").iter()).filter(|r| r["booked"] == json!(true)) {
+                held.insert(r["journal_entry"].as_str().unwrap().to_string());
+                for e in r["book_entries"].as_array().into_iter().flatten() {
+                    held.insert(e["journal_entry"].as_str().unwrap().to_string());
+                }
+            }
+            count += self.entries(*a).await;
+        }
+        assert_eq!(count, held.len() as i64, "one entry per booked row, never two");
+    }
+    /// Debit minus credit that the entries of `sources` left on `account`.
+    async fn gl_for(&self, account: Uuid, sources: &[Uuid]) -> Decimal {
+        let mut tx = self.k.db.tenant_tx(self.tenant).await.unwrap();
+        sqlx::query_scalar(
+            "select coalesce(sum(l.debit - l.credit), 0) from journal_line l join journal_entry e on e.tenant_id = l.tenant_id and e.id = l.entry_id \
+             where l.tenant_id = $1 and l.account_id = $2 and e.source_id = any($3)",
+        )
+        .bind(self.tenant)
+        .bind(account)
+        .bind(sources)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+    }
+    /// Entries a document posted, reversals not counted.
+    async fn postings(&self, source: Uuid) -> i64 {
+        let mut tx = self.k.db.tenant_tx(self.tenant).await.unwrap();
+        sqlx::query_scalar("select count(*) from journal_entry where tenant_id = $1 and source_id = $2 and reversal_of is null")
+            .bind(self.tenant)
+            .bind(source)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap()
+    }
+    /// The trial balance of `company` (in `book` when given) from 2019 to today balances.
+    async fn balanced(&self, company: Uuid, book: Option<Uuid>) {
+        let mut p: HashMap<String, String> = [("company", company.to_string()), ("from_date", "2019-01-01".into()), ("to_date", chrono::Utc::now().date_naive().to_string())]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        if let Some(b) = book {
+            p.insert("finance_book".into(), b.to_string());
+        }
+        let tb = ferrum_domain::reports::run(&self.k, &self.admin, "trial_balance", &p).await.expect("trial balance");
+        assert_eq!(tb["meta"]["balanced"], json!(true), "{book:?}: {}", tb["totals"]);
+    }
+    async fn account(&self, company: Uuid, name: &str) -> Uuid {
+        uid(&self.find_one("Account", json!({"account_name": name, "company": company.to_string()})).await)
+    }
+}
+
+/// The figures that must add up across a split, in one book: cost, accumulated depreciation, net book value, salvage.
+fn figures(x: &Doc, book: Option<Uuid>) -> [Decimal; 4] {
+    match book {
+        None => [dec(&x["total_asset_cost"]), dec(&x["accumulated_depreciation"]), dec(&x["value_after_depreciation"]), dec(&x["salvage_value"])],
+        Some(b) => {
+            let r = rows(x, "finance_books").into_iter().find(|r| r["finance_book"] == json!(b.to_string())).expect("the book's row");
+            let (acc, value) = (dec(&r["accumulated_depreciation"]), dec(&r["value_after_depreciation"]));
+            let salvage = if r["salvage_value"].is_null() { dec(&x["salvage_value"]) } else { dec(&r["salvage_value"]) };
+            [acc + value, acc, value, salvage]
+        }
+    }
 }
 
 struct Setup {
@@ -225,6 +294,13 @@ async fn scenario() {
     a_table_must_total_100_and_run_without_gaps(&t).await;
     an_asset_user_cannot_make_a_table(&t).await;
     a_table_needs_yearly_periods(&t, &s).await;
+    let (chairs, part, shared) = a_split_after_a_repair_and_a_revaluation_adds_up(&t, &s).await;
+    a_shared_repair_cannot_be_cancelled(&t, &s, chairs, part, &shared).await;
+    let stools = three_of_ten_are_scrapped_in_one_step(&t, &s).await;
+    units_are_bounded_and_guarded(&t, stools).await;
+    two_of_seven_are_sold_through_one_invoice(&t, &s, stools).await;
+    a_split_through_the_gate_repeats_safely(&t, stools).await;
+    a_partial_disposal_submitted_twice_posts_once(&t, &s, stools).await;
 }
 
 /// An asset already in the books, from `json` over the setup's defaults.
