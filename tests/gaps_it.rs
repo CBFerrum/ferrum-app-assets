@@ -129,19 +129,26 @@ impl T {
     /// Each booked row of assets that share rows (one split off another keeps the rows booked before) was booked
     /// by one entry, never two: the entries naming the assets are exactly the entries their rows hold.
     async fn posted_once_together(&self, assets: &[Uuid]) {
-        let mut held = std::collections::HashSet::new();
+        // The rows' entries are read from the tables: `book_entries` is hidden from the record's answer.
+        let mut tx = self.k.db.tenant_tx(self.tenant).await.unwrap();
+        let held: i64 = sqlx::query_scalar(
+            "select count(distinct je) from ( \
+               select journal_entry as je from e_asset__schedule where tenant_id = $1 and parent_id = any($2) and booked \
+               union all select (e->>'journal_entry')::uuid from e_asset__schedule r, jsonb_array_elements(coalesce(r.book_entries, '[]'::jsonb)) e \
+                 where r.tenant_id = $1 and r.parent_id = any($2) and r.booked \
+               union all select journal_entry from e_asset__book_schedule where tenant_id = $1 and parent_id = any($2) and booked) x",
+        )
+        .bind(self.tenant)
+        .bind(assets)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        drop(tx);
         let mut count = 0;
         for a in assets {
-            let doc = self.get("Asset", *a).await;
-            for r in rows(&doc, "schedule").iter().chain(rows(&doc, "book_schedule").iter()).filter(|r| r["booked"] == json!(true)) {
-                held.insert(r["journal_entry"].as_str().unwrap().to_string());
-                for e in r["book_entries"].as_array().into_iter().flatten() {
-                    held.insert(e["journal_entry"].as_str().unwrap().to_string());
-                }
-            }
             count += self.entries(*a).await;
         }
-        assert_eq!(count, held.len() as i64, "one entry per booked row, never two");
+        assert_eq!(count, held, "one entry per booked row, never two");
     }
     /// Debit minus credit that the entries of `sources` left on `account`.
     async fn gl_for(&self, account: Uuid, sources: &[Uuid]) -> Decimal {
