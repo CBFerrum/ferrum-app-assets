@@ -19,7 +19,7 @@ use ferrum_domain::util::{b, company, d, elevated, get, id, money, rows, s, set,
 use ferrum_kernel::{Doc, DocHook, Error, FieldError, HookCtx, Result};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 fn docstatus(doc: &Doc) -> i64 {
@@ -88,6 +88,9 @@ impl DocHook for DisposalHook {
         if s(doc, "disposal_type") == Some("Sell") {
             let co = company(hc.kernel, hc.ctx, hc.tx, id(&current, "company").unwrap_or_default()).await?;
             check_places(doc, "sale_amount", co.precision)?;
+        }
+        if s(doc, "disposal_type") == Some("Transfer") {
+            check_transfer(hc, doc, &current).await?;
         }
         Ok(())
     }
@@ -171,7 +174,12 @@ impl DocHook for DisposalHook {
             }
             _ => Decimal::ZERO,
         };
-        let gain = proceeds - value;
+        // A transfer leaves at its net book value: what the receiving company owes, no gain or loss.
+        let transfer = match s(doc, "disposal_type") {
+            Some("Transfer") => Some(id(doc, "transfer_account").ok_or_else(|| Error::field("transfer_account", "is required"))?),
+            _ => None,
+        };
+        let gain = if transfer.is_some() { Decimal::ZERO } else { proceeds - value };
         let category = id(&current, "asset_category").ok_or_else(|| Error::internal("asset without category"))?;
         let (_, accounts) = setup::accounts(hc.kernel, hc.ctx, hc.tx, category, co.id).await?;
         let fixed_asset = id(&current, "fixed_asset_account").unwrap_or(accounts.fixed_asset);
@@ -189,7 +197,9 @@ impl DocHook for DisposalHook {
         // The invoice already credited the proceeds to the fixed asset account.
         entry.lines.push(Line::new(fixed_asset, -(cost - proceeds), &co.currency_code).cost_center(cc).remarks(memo.clone()));
         let mut disposal_account = Value::Null;
-        if !gain.is_zero() {
+        if let Some(acc) = transfer {
+            entry.lines.push(Line::new(acc, value, &co.currency_code).cost_center(cc).remarks(memo.clone()));
+        } else if !gain.is_zero() {
             let acc = accounts.disposal()?;
             disposal_account = json!(acc.to_string());
             entry.lines.push(Line::new(acc, -gain, &co.currency_code).cost_center(cc).remarks(if gain > Decimal::ZERO {
@@ -202,6 +212,7 @@ impl DocHook for DisposalHook {
         // A finance book that kept its own depreciation (or value) leaves the difference from the
         // common books on its accounts: its own entry clears it into its gain or loss.
         let mut book_values = Vec::new();
+        let mut values_in = HashMap::new();
         for bk in asset::books(&current) {
             let value_in = asset::net_book_value(hc.tx, hc.ctx, &current, Some(bk)).await?;
             let more_depreciation = asset::accumulated(&current, Some(bk)) - accumulated;
@@ -221,14 +232,25 @@ impl DocHook for DisposalHook {
                 entry.lines.push(Line::new(fixed_asset, -more_cost, &co.currency_code).cost_center(cc).remarks(memo.clone()));
             }
             if !more_gain.is_zero() {
-                entry.lines.push(Line::new(accounts.disposal()?, -more_gain, &co.currency_code).cost_center(cc).remarks(memo.clone()));
+                let other = match transfer {
+                    Some(acc) => acc,
+                    None => accounts.disposal()?,
+                };
+                entry.lines.push(Line::new(other, -more_gain, &co.currency_code).cost_center(cc).remarks(memo.clone()));
             }
             if !entry.lines.is_empty() {
                 ledger::post(hc.tx, hc.ctx, entry, co.precision).await?;
             }
-            book_values.push(json!({"finance_book": bk.to_string(), "net_book_value": money(value_in), "gain_or_loss": money(proceeds - value_in)}));
+            let book_gain = if transfer.is_some() { Decimal::ZERO } else { proceeds - value_in };
+            book_values.push(json!({"finance_book": bk.to_string(), "net_book_value": money(value_in), "gain_or_loss": money(book_gain)}));
+            values_in.insert(bk, value_in);
         }
         let mut v = Doc::new();
+        if transfer.is_some() {
+            let new = transfer_in(hc, doc, &current, &snapshot, (cost, accumulated, value), &values_in, on).await?;
+            v.insert("new_asset".into(), json!(new.to_string()));
+        }
+        let proceeds = if transfer.is_some() { value } else { proceeds };
         v.insert("book_values".into(), if book_values.is_empty() { Value::Null } else { Value::Array(book_values) });
         v.insert("gross_amount".into(), money(cost));
         v.insert("accumulated_depreciation".into(), money(accumulated));
@@ -272,6 +294,10 @@ impl DocHook for DisposalHook {
     async fn on_cancel(&self, hc: &mut HookCtx<'_>, doc: &Doc) -> Result<()> {
         let me = id(doc, "id").ok_or_else(|| Error::internal("disposal without id"))?;
         let a = id(doc, "asset").ok_or_else(|| Error::field("asset", "is required"))?;
+        // A transfer is undone whole: the receiving company's asset first, by its own rules.
+        if let Some(new) = id(doc, "new_asset") {
+            hc.kernel.cancel_tx(&elevated(hc.ctx), hc.tx, "Asset", new, None).await?;
+        }
         let (mut current, old) = asset::open(hc.kernel, hc.ctx, hc.tx, a).await?;
         let co = company(hc.kernel, hc.ctx, hc.tx, id(&current, "company").unwrap_or_default()).await?;
         ledger::reverse(hc.tx, hc.ctx, "AssetDisposal", me, hc.ctx.today(), co.precision).await?;
@@ -321,6 +347,123 @@ impl DocHook for DisposalHook {
         hc.kernel.set_values_tx(&sys(hc.ctx), hc.tx, "AssetDisposal", me, v).await?;
         Ok(Some(created("SalesInvoice", &inv)))
     }
+}
+
+/// A transfer's checks: another company of the same currency, each transfer account in its own
+/// company, the receiving cost center the receiving company's, the category's accounts there.
+async fn check_transfer(hc: &mut HookCtx<'_>, doc: &Doc, current: &Doc) -> Result<()> {
+    let from = id(current, "company").unwrap_or_default();
+    let to = id(doc, "to_company").ok_or_else(|| Error::field("to_company", "is required"))?;
+    if to == from {
+        return Err(Error::field("to_company", "is the asset's own company: use an asset movement inside one company"));
+    }
+    let (a, b) = (company(hc.kernel, hc.ctx, hc.tx, from).await?, company(hc.kernel, hc.ctx, hc.tx, to).await?);
+    if a.currency_id != b.currency_id {
+        return Err(Error::field("to_company", "the companies keep different currencies: sell the asset instead"));
+    }
+    let mine = id(doc, "transfer_account").ok_or_else(|| Error::field("transfer_account", "is required"))?;
+    setup::check_account(hc.kernel, hc.ctx, hc.tx, mine, from, "transfer_account").await?;
+    let theirs = id(doc, "to_transfer_account").ok_or_else(|| Error::field("to_transfer_account", "is required"))?;
+    setup::check_account(hc.kernel, hc.ctx, hc.tx, theirs, to, "to_transfer_account").await?;
+    if let Some(cc) = id(doc, "to_cost_center") {
+        let center = get(hc.kernel, hc.ctx, hc.tx, "CostCenter", cc).await?;
+        if id(&center, "company") != Some(to) {
+            return Err(Error::field("to_cost_center", "is not a cost center of the receiving company"));
+        }
+    }
+    let category = id(current, "asset_category").ok_or_else(|| Error::internal("asset without category"))?;
+    setup::accounts(hc.kernel, hc.ctx, hc.tx, category, to).await?;
+    Ok(())
+}
+
+/// The receiving half of a transfer: the asset continued in the receiving company, made as the
+/// caller (whose right to create an asset there decides), then submitted; and its entry, which
+/// takes in the cost and depreciation at the net book value owed (`figures`: cost, accumulated,
+/// net book value). Returns the new asset.
+async fn transfer_in(
+    hc: &mut HookCtx<'_>,
+    doc: &Doc,
+    current: &Doc,
+    snapshot: &Value,
+    figures: (Decimal, Decimal, Decimal),
+    values_in: &HashMap<Uuid, Decimal>,
+    on: chrono::NaiveDate,
+) -> Result<Uuid> {
+    let (cost, accumulated, value) = figures;
+    let me = id(doc, "id").ok_or_else(|| Error::internal("disposal without id"))?;
+    let to = id(doc, "to_company").ok_or_else(|| Error::field("to_company", "is required"))?;
+    for (bk, value_in) in values_in {
+        if *value_in > cost {
+            let book = get(hc.kernel, hc.ctx, hc.tx, "FinanceBook", *bk).await?;
+            return Err(Error::invalid(format!(
+                "in finance book {} asset {} is carried above its cost; it cannot be transferred, sell it",
+                s(&book, "finance_book_name").unwrap_or_default(),
+                named(current)
+            )));
+        }
+    }
+    let a = id(current, "id").ok_or_else(|| Error::internal("asset without id"))?;
+    let (mut input, percents) = asset::continued(current, snapshot, me, cost, accumulated, values_in);
+    input.insert("company".into(), json!(to.to_string()));
+    input.insert("location".into(), doc.get("to_location").cloned().unwrap_or(Value::Null));
+    input.insert("cost_center".into(), doc.get("to_cost_center").cloned().unwrap_or(Value::Null));
+    let made = hc.kernel.insert_tx(hc.ctx, hc.tx, "Asset", input).await?;
+    let new = id(&made, "id").ok_or_else(|| Error::internal("asset without id"))?;
+    let mut v = Doc::new();
+    v.insert("transferred_from".into(), json!(a.to_string()));
+    if !percents["asset"].is_null() {
+        v.insert("table_percents".into(), percents["asset"].clone());
+    }
+    hc.kernel.set_values_tx(&sys(hc.ctx), hc.tx, "Asset", new, v).await?;
+    for r in rows(&made, "finance_books") {
+        let (Some(row), Some(bk)) = (id(&r, "id"), id(&r, "finance_book")) else { continue };
+        let kept = &percents["books"][bk.to_string()];
+        if !kept.is_null() {
+            let mut w = Doc::new();
+            w.insert("table_percents".into(), kept.clone());
+            hc.kernel.set_child_values_tx(&sys(hc.ctx), hc.tx, "Asset", "finance_books", row, w).await?;
+        }
+    }
+    let engine = elevated(hc.ctx);
+    hc.kernel.submit_tx(&engine, hc.tx, "Asset", new, None).await?;
+    let b = get(hc.kernel, hc.ctx, hc.tx, "Asset", new).await?;
+    let co = company(hc.kernel, hc.ctx, hc.tx, to).await?;
+    let category = id(&b, "asset_category").ok_or_else(|| Error::internal("asset without category"))?;
+    let (_, accounts) = setup::accounts(hc.kernel, hc.ctx, hc.tx, category, to).await?;
+    let fixed_asset = id(&b, "fixed_asset_account").unwrap_or(accounts.fixed_asset);
+    let theirs = id(doc, "to_transfer_account").ok_or_else(|| Error::field("to_transfer_account", "is required"))?;
+    let cc = id(&b, "cost_center");
+    let memo = format!("Transfer of {} {} from another company", named(&b), s(&b, "asset_name").unwrap_or_default());
+    let mut entry = Entry::new(to, on, "AssetDisposal", me, s(doc, "number").map(str::to_string));
+    entry.memo = Some(memo.clone());
+    entry.lines.push(Line::new(fixed_asset, cost, &co.currency_code).cost_center(cc).remarks(memo.clone()));
+    if !accumulated.is_zero() {
+        let acc = match id(&b, "accumulated_depreciation_account") {
+            Some(acc) => acc,
+            None => accounts.accumulated()?,
+        };
+        entry.lines.push(Line::new(acc, -accumulated, &co.currency_code).cost_center(cc).remarks(memo.clone()));
+    }
+    entry.lines.push(Line::new(theirs, -value, &co.currency_code).cost_center(cc).remarks(memo.clone()));
+    ledger::post(hc.tx, hc.ctx, entry, co.precision).await?;
+    // A finance book that kept its own value: the mirror of the sending book's entry.
+    for (bk, value_in) in values_in {
+        let delta = value - *value_in;
+        if delta.is_zero() {
+            continue;
+        }
+        let acc = match id(&b, "accumulated_depreciation_account") {
+            Some(acc) => acc,
+            None => accounts.accumulated()?,
+        };
+        let mut entry = Entry::new(to, on, "AssetDisposal", me, s(doc, "number").map(str::to_string));
+        entry.memo = Some(format!("{memo}, in a finance book of its own"));
+        entry.finance_book = Some(*bk);
+        entry.lines.push(Line::new(acc, -delta, &co.currency_code).cost_center(cc).remarks(memo.clone()));
+        entry.lines.push(Line::new(theirs, delta, &co.currency_code).cost_center(cc).remarks(memo.clone()));
+        ledger::post(hc.tx, hc.ctx, entry, co.precision).await?;
+    }
+    Ok(new)
 }
 
 pub struct SalesInvoiceHook;

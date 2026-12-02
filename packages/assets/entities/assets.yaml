@@ -186,10 +186,11 @@
     - {name: last_verified_date, type: date, read_only: true, no_copy: true, in_filter: true, label: Last Verified}
     - {name: next_verification_date, type: date, read_only: true, no_copy: true, in_filter: true, label: Next Verification}
     - {name: verification_result, type: select, options: [Found, Not Found], read_only: true, no_copy: true, in_filter: true, label: Last Check Found, description: What the latest standing verification found}
-    - {name: status, type: select, options: [Draft, Submitted, Partially Depreciated, Fully Depreciated, In Maintenance, Out of Order, Sold, Scrapped, Cancelled], default: Draft, read_only: true, no_copy: true, in_list: true, in_filter: true}
+    - {name: status, type: select, options: [Draft, Submitted, Partially Depreciated, Fully Depreciated, In Maintenance, Out of Order, Sold, Scrapped, Transferred, Cancelled], default: Draft, read_only: true, no_copy: true, in_list: true, in_filter: true}
     - {name: disposal, type: link, to: AssetDisposal, read_only: true, no_copy: true}
     - {name: disposal_date, type: date, read_only: true, no_copy: true}
     - {name: split_from, type: link, to: Asset, read_only: true, no_copy: true, in_filter: true, description: The grouped asset this one was split off}
+    - {name: transferred_from, type: link, to: Asset, read_only: true, no_copy: true, in_filter: true, description: "The asset in the sending company this one continues"}
     - {name: description, type: text}
   form:
     - {label: Asset, fields: [asset_name, item, asset_category, company, currency, location, custodian, expected_return_date, cost_center, asset_quantity, status]}
@@ -197,7 +198,7 @@
     - {label: Purchase, fields: [purchase_date, available_for_use_date, gross_purchase_amount, is_existing_asset, purchase_invoice, opening_accumulated_depreciation, opening_number_of_booked_depreciations]}
     - {label: Depreciation, fields: [calculate_depreciation, depreciation_method, total_number_of_depreciations, frequency_of_depreciation, rate_of_depreciation, depreciation_table, total_estimated_units, usage_unit, start_convention, depreciation_start_date, salvage_value, schedule]}
     - {label: Finance Books, collapsible: true, fields: [finance_books, book_schedule]}
-    - {label: Values, fields: [total_asset_cost, additional_asset_cost, value_adjustments, carried_cost, accumulated_depreciation, value_after_depreciation, next_depreciation_date, disposal, disposal_date, split_from]}
+    - {label: Values, fields: [total_asset_cost, additional_asset_cost, value_adjustments, carried_cost, accumulated_depreciation, value_after_depreciation, next_depreciation_date, disposal, disposal_date, split_from, transferred_from]}
     - {label: Verification, fields: [last_verified_date, next_verification_date, verification_result]}
     - {label: Accounts, collapsible: true, fields: [fixed_asset_account, accumulated_depreciation_account, depreciation_expense_account]}
     - {label: More, collapsible: true, fields: [description]}

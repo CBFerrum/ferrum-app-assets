@@ -286,7 +286,11 @@ async fn status(tx: &mut Tx, tenant: Uuid, doc: &Doc, exclude: Option<Uuid>) -> 
             .bind(disposal)
             .fetch_optional(&mut **tx)
             .await?;
-        return Ok(if kind.as_deref() == Some("Sell") { "Sold" } else { "Scrapped" });
+        return Ok(match kind.as_deref() {
+            Some("Sell") => "Sold",
+            Some("Transfer") => "Transferred",
+            _ => "Scrapped",
+        });
     }
     let (repair, servicing): (bool, bool) = sqlx::query_as(
         "select exists(select 1 from e_asset_repair where tenant_id = $1 and asset = $2 and docstatus = 0 and repair_status = 'Pending' and id is distinct from $3), \
@@ -741,6 +745,124 @@ pub(crate) async fn split(k: &Kernel, ctx: &Ctx, tx: &mut Tx, asset: Uuid, qty: 
     Ok(new)
 }
 
+/// The draft of the asset another company continues `a` as, after `a` was depreciated up to its
+/// transfer by disposal `disposal` (`snapshot`: the rows that cut removed): its cost (`cost`) is
+/// what `a` was carried at, its opening depreciation what was booked (`accumulated`, and in each
+/// finance book cost less that book's net book value, `book_values`), its plan the periods left,
+/// from the first row the cut removed, over whole periods. Units of production continue with the
+/// units not yet used, a manual plan with the rows removed less what was booked of the running one.
+/// The caller sets the company, location and cost center; the table's percents (with which the
+/// draft is drafted again) are in the second value, the asset's then each finance book's, to be set
+/// once the draft is saved.
+pub(crate) fn continued(a: &Doc, snapshot: &Value, disposal: Uuid, cost: Decimal, accumulated: Decimal, book_values: &HashMap<Uuid, Decimal>) -> (Doc, Value) {
+    let removed = |bk: Book| -> Vec<Doc> {
+        let list = match bk {
+            None => snapshot["schedule"].clone(),
+            Some(b) => snapshot["books"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|x| x["finance_book"] == json!(b.to_string()))
+                .map(|x| x["rows"].clone())
+                .unwrap_or_default(),
+        };
+        list.as_array().into_iter().flatten().filter_map(|r| r.as_object().cloned()).collect()
+    };
+    // Periods behind and the first date ahead: at least one period is left while anything is.
+    let ahead = |bk: Book| -> (i64, Value) {
+        let seen = as_in(a, bk);
+        let periods = int(&seen, "total_number_of_depreciations");
+        let booked = rows_in(a, bk).iter().filter(|r| b(r, "booked") && id(r, "disposal").is_none()).count() as i64;
+        let behind = int(&seen, "opening_number_of_booked_depreciations") + booked;
+        match removed(bk).first().and_then(|r| r.get("schedule_date").cloned()) {
+            Some(next) => (behind.min(periods - 1).max(0), next),
+            None => (periods, Value::Null),
+        }
+    };
+    let mut new = Doc::new();
+    for f in [
+        "asset_name",
+        "item",
+        "asset_category",
+        "asset_quantity",
+        "serial_number",
+        "manufacturer",
+        "model_number",
+        "warranty_expiry_date",
+        "end_of_life_date",
+        "purchase_date",
+        "available_for_use_date",
+        "description",
+        "calculate_depreciation",
+        "depreciation_method",
+        "total_number_of_depreciations",
+        "frequency_of_depreciation",
+        "rate_of_depreciation",
+        "start_convention",
+        "salvage_value",
+        "depreciation_table",
+        "usage_unit",
+    ] {
+        if let Some(v) = a.get(f).filter(|v| !v.is_null()) {
+            new.insert(f.into(), v.clone());
+        }
+    }
+    // What is left is spread over whole periods.
+    if !matches!(s(a, "start_convention"), None | Some("Full First Period")) {
+        new.insert("start_convention".into(), json!("Full First Period"));
+    }
+    let (behind, next) = ahead(None);
+    new.insert("is_existing_asset".into(), json!(true));
+    new.insert("gross_purchase_amount".into(), money(cost));
+    new.insert("opening_accumulated_depreciation".into(), money(accumulated));
+    new.insert("opening_number_of_booked_depreciations".into(), json!(behind));
+    new.insert("depreciation_start_date".into(), next);
+    match s(a, "depreciation_method") {
+        Some("Units of Production") => {
+            let used: Decimal = rows_in(a, None).iter().filter(|r| b(r, "booked")).map(|r| d(r, "units")).sum();
+            new.insert("total_estimated_units".into(), json!((d(a, "total_estimated_units") - used).max(Decimal::ZERO).normalize().to_string()));
+        }
+        Some("Manual") => {
+            let running = rows_in(a, None).iter().filter(|r| id(r, "disposal") == Some(disposal)).map(|r| d(r, "depreciation_amount")).sum::<Decimal>();
+            let mut list = Vec::new();
+            for (i, r) in removed(None).iter().enumerate() {
+                let amount = d(r, "depreciation_amount") - if i == 0 { running } else { Decimal::ZERO };
+                if amount > Decimal::ZERO {
+                    list.push(json!({"schedule_date": r.get("schedule_date"), "depreciation_amount": money(amount)}));
+                }
+            }
+            new.insert("schedule".into(), Value::Array(list));
+        }
+        _ => {}
+    }
+    let mut percents = json!({"asset": a.get("table_percents").cloned().unwrap_or(Value::Null), "books": {}});
+    let mut list = Vec::new();
+    for r in rows(a, "finance_books") {
+        let Some(bk) = id(&r, "finance_book") else { continue };
+        let mut row = Doc::new();
+        row.insert("finance_book".into(), json!(bk.to_string()));
+        for f in BOOK_FIELDS.iter().filter(|f| {
+            !["opening_accumulated_depreciation", "opening_number_of_booked_depreciations", "depreciation_start_date", "table_percents"].contains(f)
+        }) {
+            if let Some(v) = r.get(*f).filter(|v| !v.is_null()) {
+                row.insert(f.to_string(), v.clone());
+            }
+        }
+        if row.contains_key("start_convention") && !matches!(s(&r, "start_convention"), Some("Full First Period")) {
+            row.insert("start_convention".into(), json!("Full First Period"));
+        }
+        let (behind, next) = ahead(Some(bk));
+        let value = book_values.get(&bk).copied().unwrap_or_default();
+        row.insert("opening_accumulated_depreciation".into(), money(cost - value));
+        row.insert("opening_number_of_booked_depreciations".into(), json!(behind));
+        row.insert("depreciation_start_date".into(), next);
+        percents["books"][bk.to_string()] = r.get("table_percents").cloned().unwrap_or(Value::Null);
+        list.push(Value::Object(row));
+    }
+    new.insert("finance_books".into(), Value::Array(list));
+    (new, percents)
+}
+
 /// Refuses to undo a capitalized repair or value adjustment (`table`, row `document`) on `asset`
 /// once an asset split off after it carries its share: undone, the two would no longer add up.
 pub(crate) async fn refuse_if_shared(tx: &mut Tx, tenant: Uuid, asset: Uuid, table: &'static str, document: Uuid) -> Result<()> {
@@ -966,8 +1088,9 @@ async fn defaults(hc: &mut HookCtx<'_>, doc: &mut Doc) -> Result<()> {
             }
         }
     }
-    // A table's percents are copied while the asset is a draft: one edited later moves no submitted plan.
-    if b(doc, "calculate_depreciation") {
+    // A table's percents are copied while the asset is a draft: one edited later moves no submitted plan
+    // (an asset continued from another company keeps the percents it came with).
+    if b(doc, "calculate_depreciation") && id(doc, "transferred_from").is_none() {
         if s(doc, "depreciation_method") == Some("Table")
             && let Some(t) = id(doc, "depreciation_table")
         {

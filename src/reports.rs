@@ -63,7 +63,7 @@ fn param(name: &str) -> Value {
         "group_by" => json!({"name": name, "label": "Group By", "type": "select", "options": ["Asset", "Asset Category", "Location"], "default": "Asset"}),
         "days" => json!({"name": name, "label": "Due Within (Days)", "type": "select", "options": ["0", "7", "30", "90", "365"], "default": "30"}),
         "assign_to" => json!({"name": name, "label": "Assigned To (email)", "type": "data"}),
-        "disposal_type" => json!({"name": name, "label": "Disposal Type", "type": "select", "options": ["Sell", "Scrap"]}),
+        "disposal_type" => json!({"name": name, "label": "Disposal Type", "type": "select", "options": ["Sell", "Scrap", "Transfer"]}),
         other => param_def(other),
     }
 }

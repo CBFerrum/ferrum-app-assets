@@ -173,16 +173,22 @@
   submittable: true
   company_scoped: true
   numbering: {template: "ADS-{FY}-{seq:5}", date_field: disposal_date}
-  description: "Scrap: submitting writes the asset off. Sell: create the sales invoice; submitting the invoice submits this disposal and books the gain or loss. Depreciation due up to the disposal date is booked first."
+  description: "Scrap: submitting writes the asset off. Sell: create the sales invoice; submitting the invoice submits this disposal and books the gain or loss. Depreciation due up to the disposal date is booked first. Transfer: submitting moves the asset to another company of the workspace at its net book value; cancelling brings it back."
   fields:
     - {name: company, type: link, to: Company, required: true, default_expr: "user.default_company", in_filter: true}
     - {name: asset, type: link, to: Asset, required: true, in_list: true, in_filter: true}
     - {name: units, type: int, min: 1, label: Units to Dispose Of, description: "For a grouped asset: how many units leave. Empty: all of it. Fewer than it has: they are split off into an asset of their own when this is submitted, and that asset is the one disposed of"}
-    - {name: disposal_type, type: select, options: [Sell, Scrap], required: true, default: Scrap, in_list: true, in_filter: true}
+    - {name: disposal_type, type: select, options: [Sell, Scrap, Transfer], required: true, default: Scrap, in_list: true, in_filter: true}
     - {name: disposal_date, type: date, required: true, default_expr: today, in_list: true, description: "For a sale: the invoice's posting date"}
     - {name: customer, type: link, to: Customer, visible_if: "doc.disposal_type == 'Sell'", required_if: "doc.disposal_type == 'Sell'"}
     - {name: sale_amount, type: currency, min: "0", visible_if: "doc.disposal_type == 'Sell'", required_if: "doc.disposal_type == 'Sell'", description: Price before taxes in the company currency; the invoice line uses it}
     - {name: sales_invoice, type: link, to: SalesInvoice, read_only: true, no_copy: true}
+    - {name: to_company, type: link, to: Company, label: Receiving Company, visible_if: "doc.disposal_type == 'Transfer'", required_if: "doc.disposal_type == 'Transfer'", in_filter: true}
+    - {name: to_location, type: link, to: Location, link_filters: {is_group: false}, label: Receiving Location, visible_if: "doc.disposal_type == 'Transfer'", required_if: "doc.disposal_type == 'Transfer'"}
+    - {name: to_cost_center, type: link, to: CostCenter, link_filters: {is_group: false}, label: Receiving Cost Center, visible_if: "doc.disposal_type == 'Transfer'", description: "Empty: the receiving company's default for assets"}
+    - {name: transfer_account, type: link, to: Account, link_filters: {is_group: false}, visible_if: "doc.disposal_type == 'Transfer'", required_if: "doc.disposal_type == 'Transfer'", description: "In this company: the account that carries what the receiving company owes for the asset"}
+    - {name: to_transfer_account, type: link, to: Account, link_filters: {is_group: false}, label: Receiving Company's Transfer Account, visible_if: "doc.disposal_type == 'Transfer'", required_if: "doc.disposal_type == 'Transfer'", description: "In the receiving company: the account that carries what it owes for the asset"}
+    - {name: new_asset, type: link, to: Asset, read_only: true, no_copy: true, label: Asset in the Receiving Company}
     - {name: cost_center, type: link, to: CostCenter, link_filters: {is_group: false}}
     - {name: gross_amount, type: currency, read_only: true, no_copy: true, label: Asset Cost}
     - {name: accumulated_depreciation, type: currency, read_only: true, no_copy: true}
