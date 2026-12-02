@@ -177,6 +177,7 @@
   fields:
     - {name: company, type: link, to: Company, required: true, default_expr: "user.default_company", in_filter: true}
     - {name: asset, type: link, to: Asset, required: true, in_list: true, in_filter: true}
+    - {name: units, type: int, min: 1, label: Units to Dispose Of, description: "For a grouped asset: how many units leave. Empty: all of it. Fewer than it has: they are split off into an asset of their own when this is submitted, and that asset is the one disposed of"}
     - {name: disposal_type, type: select, options: [Sell, Scrap], required: true, default: Scrap, in_list: true, in_filter: true}
     - {name: disposal_date, type: date, required: true, default_expr: today, in_list: true, description: "For a sale: the invoice's posting date"}
     - {name: customer, type: link, to: Customer, visible_if: "doc.disposal_type == 'Sell'", required_if: "doc.disposal_type == 'Sell'"}

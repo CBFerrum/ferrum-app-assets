@@ -10,7 +10,7 @@
 
 use crate::asset::{self, day, in_service};
 use crate::setup;
-use crate::{check_places, installed, named};
+use crate::{check_places, installed, int, named, schedule};
 use async_trait::async_trait;
 use ferrum_app_erp::ledger::{self, Entry, Line};
 use ferrum_domain::flow::create_for_user;
@@ -47,9 +47,14 @@ impl DocHook for DisposalHook {
         }
         // A preview from what is booked now; the submit books the depreciation due by the date.
         let proceeds = if s(doc, "disposal_type") == Some("Sell") { d(doc, "sale_amount") } else { Decimal::ZERO };
-        let value = d(&current, "value_after_depreciation");
-        set(doc, "gross_amount", money(d(&current, "total_asset_cost")));
-        set(doc, "accumulated_depreciation", money(d(&current, "accumulated_depreciation")));
+        // Some units of a grouped asset: their share, as the split will make it.
+        let (units, all) = (int(doc, "units"), int(&current, "asset_quantity"));
+        let co = company(hc.kernel, hc.ctx, hc.tx, id(&current, "company").unwrap_or_default()).await?;
+        let share = |v: Decimal| if units >= 1 && units < all { schedule::round(v * Decimal::from(units) / Decimal::from(all), co.precision) } else { v };
+        let (cost, accumulated) = (share(d(&current, "total_asset_cost")), share(d(&current, "accumulated_depreciation")));
+        let value = cost - accumulated;
+        set(doc, "gross_amount", money(cost));
+        set(doc, "accumulated_depreciation", money(accumulated));
         set(doc, "net_book_value", money(value));
         set(doc, "proceeds", money(proceeds));
         set(doc, "gain_or_loss", money(proceeds - value));
@@ -69,6 +74,9 @@ impl DocHook for DisposalHook {
                     s(&current, "status").unwrap_or_default().to_lowercase()
                 ),
             ));
+        }
+        if doc.get("units").is_some_and(|u| !u.is_null()) && !(1..=int(&current, "asset_quantity")).contains(&int(doc, "units")) {
+            return Err(Error::field("units", format!("must be from 1 to {}, the units asset {} has", int(&current, "asset_quantity"), named(&current))));
         }
         let on = day(doc, "disposal_date").ok_or_else(|| Error::field("disposal_date", "is required"))?;
         if on > hc.ctx.today() {
@@ -129,8 +137,25 @@ impl DocHook for DisposalHook {
 
     async fn on_submit(&self, hc: &mut HookCtx<'_>, doc: &Doc) -> Result<()> {
         let me = id(doc, "id").ok_or_else(|| Error::internal("disposal without id"))?;
-        let a = id(doc, "asset").ok_or_else(|| Error::field("asset", "is required"))?;
+        let mut a = id(doc, "asset").ok_or_else(|| Error::field("asset", "is required"))?;
         let on = day(doc, "disposal_date").ok_or_else(|| Error::field("disposal_date", "is required"))?;
+        // Some units of a grouped asset: read again under the asset's lock (another disposal may have
+        // taken units since this one was saved), split off, and the part is what this disposes of.
+        let units = int(doc, "units");
+        if units >= 1 {
+            let (grouped, _) = asset::open(hc.kernel, hc.ctx, hc.tx, a).await?;
+            let all = int(&grouped, "asset_quantity");
+            if units > all {
+                return Err(Error::field("units", format!("must be from 1 to {all}, the units asset {} has now", named(&grouped))));
+            }
+            if units < all {
+                let part = asset::split(hc.kernel, hc.ctx, hc.tx, a, units).await?;
+                a = id(&part, "id").ok_or_else(|| Error::internal("split without id"))?;
+                let mut v = Doc::new();
+                v.insert("asset".into(), json!(a.to_string()));
+                hc.kernel.set_values_tx(&sys(hc.ctx), hc.tx, "AssetDisposal", me, v).await?;
+            }
+        }
         let (mut current, old) = asset::open(hc.kernel, hc.ctx, hc.tx, a).await?;
         in_service(&current)?;
         let co = company(hc.kernel, hc.ctx, hc.tx, id(&current, "company").unwrap_or_default()).await?;

@@ -174,7 +174,8 @@ impl DocHook for AdjustmentHook {
         if let Some(n) = later {
             return Err(Error::invalid(format!("value adjustment {n} came after this one; cancel it first")));
         }
-        Ok(())
+        let (a, me) = (id(doc, "asset").unwrap_or_default(), id(doc, "id").unwrap_or_default());
+        asset::refuse_if_shared(hc.tx, hc.ctx.tenant, a, "e_asset_value_adjustment", me).await
     }
 
     async fn on_cancel(&self, hc: &mut HookCtx<'_>, doc: &Doc) -> Result<()> {
@@ -339,6 +340,8 @@ impl DocHook for RepairHook {
         if capitalized(doc, d(doc, "parts_cost")) {
             let current = get(hc.kernel, hc.ctx, hc.tx, "Asset", id(doc, "asset").unwrap_or_default()).await?;
             in_service(&current)?;
+            let (a, me) = (id(doc, "asset").unwrap_or_default(), id(doc, "id").unwrap_or_default());
+            asset::refuse_if_shared(hc.tx, hc.ctx.tenant, a, "e_asset_repair", me).await?;
         }
         Ok(())
     }

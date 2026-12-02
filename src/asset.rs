@@ -215,10 +215,17 @@ async fn changes(tx: &mut Tx, tenant: Uuid, asset: Uuid) -> Result<(Decimal, Dec
     Ok((repairs, adjustments, books.into_iter().collect()))
 }
 
+/// What splits carried into (or, negative, out of) the asset's cost in `book`: the common share on
+/// the asset, and the book's own on its row of finance books.
+pub(crate) fn carried(doc: &Doc, book: Book) -> Decimal {
+    let own = book.and_then(|bk| rows(doc, "finance_books").into_iter().find(|r| id(r, "finance_book") == Some(bk))).map(|r| d(&r, "carried_cost"));
+    d(doc, "carried_cost") + own.unwrap_or_default()
+}
+
 /// Fills each schedule's running total and order, and the asset's figures from them: its own on
 /// the asset, each finance book's on its row of finance books.
 fn columns(doc: &mut Doc, repairs: Decimal, adjustments: Decimal, by_book: &HashMap<Uuid, Decimal>) {
-    let cost = d(doc, "gross_purchase_amount") + repairs + adjustments;
+    let cost = d(doc, "gross_purchase_amount") + repairs + adjustments + carried(doc, None);
     let mut figures: HashMap<Book, (Decimal, Decimal, Value)> = HashMap::new();
     for book in every(doc) {
         let opening = d(&as_in(doc, book), "opening_accumulated_depreciation");
@@ -236,7 +243,8 @@ fn columns(doc: &mut Doc, repairs: Decimal, adjustments: Decimal, by_book: &Hash
             }
         }
         put_in(doc, book, list);
-        let cost = cost + book.and_then(|bk| by_book.get(&bk)).copied().unwrap_or_default();
+        let own = book.map(|bk| by_book.get(&bk).copied().unwrap_or_default() + carried(doc, Some(bk)) - carried(doc, None));
+        let cost = cost + own.unwrap_or_default();
         figures.insert(book, (cost, booked, next));
     }
     for t in ["schedule", "book_schedule"] {
@@ -330,12 +338,13 @@ pub(crate) async fn refresh(k: &Kernel, ctx: &Ctx, tx: &mut Tx, asset: Uuid, exc
 }
 
 /// Net book value now in `book`: cost (with capitalized repairs and value adjustments, the book's
-/// own among them) less opening and booked depreciation, counting rows booked in memory.
+/// own among them, and what a split carried) less opening and booked depreciation, counting rows
+/// booked in memory.
 pub(crate) async fn net_book_value(tx: &mut Tx, ctx: &Ctx, doc: &Doc, book: Book) -> Result<Decimal> {
     let asset = id(doc, "id").ok_or_else(|| Error::internal("asset without id"))?;
     let (repairs, adjustments, by_book) = changes(tx, ctx.tenant, asset).await?;
     let own = book.and_then(|bk| by_book.get(&bk)).copied().unwrap_or_default();
-    Ok(d(doc, "gross_purchase_amount") + repairs + adjustments + own - accumulated(doc, book))
+    Ok(d(doc, "gross_purchase_amount") + repairs + adjustments + own + carried(doc, book) - accumulated(doc, book))
 }
 
 /// Opening and booked depreciation in `book`, counting rows booked in memory.
@@ -619,8 +628,10 @@ pub(crate) fn extend_life(doc: &mut Doc, months: i64) -> Result<()> {
 /// proportion; the asset keeps what rounding leaves, and each plan's last unbooked row takes what
 /// rounding the rows left over, so every plan still ends exactly at salvage (a manual plan: at its
 /// share of what was planned). Depreciation already booked stays booked by the
-/// entries that booked it, which the two then share, so neither can undo it. Repairs and value
-/// adjustments belong to one asset: an asset they changed is not split.
+/// entries that booked it, which the two then share, so neither can undo it. Capitalized repairs
+/// and value adjustments stay whole on the asset they name: the part carries its share of them as a
+/// figure of its own (`carried_cost`, the book's own on its finance-book row) and the asset the same
+/// amount negative, so the two still add up to exactly what the one was.
 pub(crate) async fn split(k: &Kernel, ctx: &Ctx, tx: &mut Tx, asset: Uuid, qty: i64) -> Result<Doc> {
     let (mut doc, old) = open(k, ctx, tx, asset).await?;
     in_service(&doc)?;
@@ -635,9 +646,6 @@ pub(crate) async fn split(k: &Kernel, ctx: &Ctx, tx: &mut Tx, asset: Uuid, qty: 
         return Err(Error::field("split_qty", format!("must be from 1 to {}", units - 1)));
     }
     let (repairs, adjustments, by_book) = changes(tx, ctx.tenant, asset).await?;
-    if !repairs.is_zero() || !adjustments.is_zero() || by_book.values().any(|v| !v.is_zero()) {
-        return Err(Error::invalid(format!("a capitalized repair or a value adjustment changed asset {}'s value; an asset is split only before", named(&doc))));
-    }
     let co = company(k, ctx, tx, id(&doc, "company").unwrap_or_default()).await?;
     let part = |v: Decimal| schedule::round(v * Decimal::from(qty) / Decimal::from(units), co.precision);
     // Moves the split-off share of `field` from `from` to `to`.
@@ -654,6 +662,10 @@ pub(crate) async fn split(k: &Kernel, ctx: &Ctx, tx: &mut Tx, asset: Uuid, qty: 
     for f in ["gross_purchase_amount", "opening_accumulated_depreciation", "salvage_value"] {
         divide(&mut doc, &mut new, f);
     }
+    // The share of the documents that changed the value, and of what an earlier split carried.
+    let common = part(repairs + adjustments + d(&doc, "carried_cost"));
+    set(&mut new, "carried_cost", money(common));
+    set(&mut doc, "carried_cost", money(d(&doc, "carried_cost") - common));
     // Units (usage, the estimate) are not money: their share to nine places, the rest kept.
     let share_units = |from: &mut Doc, to: &mut Doc, field: &str| {
         if from.get(field).is_some_and(|v| !v.is_null()) {
@@ -674,6 +686,12 @@ pub(crate) async fn split(k: &Kernel, ctx: &Ctx, tx: &mut Tx, asset: Uuid, qty: 
                 divide(r, &mut c, f);
             }
             share_units(r, &mut c, "units");
+            if t == "finance_books" {
+                let own = id(r, "finance_book").and_then(|bk| by_book.get(&bk)).copied().unwrap_or_default();
+                let taken_here = part(own + d(r, "carried_cost"));
+                set(&mut c, "carried_cost", money(taken_here));
+                set(r, "carried_cost", money(d(r, "carried_cost") - taken_here));
+            }
             taken.push(c);
         }
         set(&mut doc, t, Value::Array(kept.into_iter().map(Value::Object).collect()));
@@ -687,7 +705,10 @@ pub(crate) async fn split(k: &Kernel, ctx: &Ctx, tx: &mut Tx, asset: Uuid, qty: 
                 let all = before.get(&bk).copied().unwrap_or_default();
                 if split_off { part(all) } else { all - part(all) }
             } else {
-                (d(x, "gross_purchase_amount") - accumulated(x, bk) - d(&seen, "salvage_value")).max(Decimal::ZERO)
+                // The documents count on the asset they name, never on the part.
+                let documents = if split_off { Decimal::ZERO } else { repairs + adjustments + bk.and_then(|b| by_book.get(&b)).copied().unwrap_or_default() };
+                let cost = d(x, "gross_purchase_amount") + documents + carried(x, bk);
+                (cost - accumulated(x, bk) - d(&seen, "salvage_value")).max(Decimal::ZERO)
             };
             let mut list = rows_in(x, bk);
             let Some(i) = list.iter().rposition(|r| !b(r, "booked")) else { continue };
@@ -718,6 +739,26 @@ pub(crate) async fn split(k: &Kernel, ctx: &Ctx, tx: &mut Tx, asset: Uuid, qty: 
     store::insert_row(tx, &ctx.schema, &ent, ctx.tenant, &new).await?;
     save(k, ctx, tx, doc, &old, None).await?;
     Ok(new)
+}
+
+/// Refuses to undo a capitalized repair or value adjustment (`table`, row `document`) on `asset`
+/// once an asset split off after it carries its share: undone, the two would no longer add up.
+pub(crate) async fn refuse_if_shared(tx: &mut Tx, tenant: Uuid, asset: Uuid, table: &'static str, document: Uuid) -> Result<()> {
+    let part: Option<String> = sqlx::query_scalar(&format!(
+        "select coalesce(s.number, s.id::text) from e_asset s where s.tenant_id = $1 and s.split_from = $2 \
+         and s.created_at > (select created_at from {table} where tenant_id = $1 and id = $3) \
+         and (coalesce(s.carried_cost, 0) <> 0 or exists (select 1 from e_asset__finance_books fb where fb.tenant_id = s.tenant_id \
+         and fb.parent_id = s.id and coalesce(fb.carried_cost, 0) <> 0)) order by s.created_at limit 1"
+    ))
+    .bind(tenant)
+    .bind(asset)
+    .bind(document)
+    .fetch_optional(&mut **tx)
+    .await?;
+    match part {
+        Some(n) => Err(Error::invalid(format!("asset {n} was split off after this and carries its share; it cannot be undone"))),
+        None => Ok(()),
+    }
 }
 
 /// Units used in a period, from an action's parameter: a decimal of 0 or more, at most nine places.
