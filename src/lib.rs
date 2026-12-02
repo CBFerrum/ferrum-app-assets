@@ -46,7 +46,10 @@ pub fn register(h: &mut HookRegistry) {
         .register("AssetMaintenanceLog", Arc::new(maintenance::LogHook))
         .register("AssetDisposal", Arc::new(disposal::DisposalHook))
         .register("SalesInvoice", Arc::new(disposal::SalesInvoiceHook))
-        .register("JournalEntry", Arc::new(disposal::JournalEntryGuard));
+        .register("JournalEntry", Arc::new(disposal::JournalEntryGuard))
+        .register("Device", Arc::new(ops::OpsHook))
+        .register("EquipmentLockout", Arc::new(ops::OpsHook))
+        .register("MaintenanceRequest", Arc::new(ops::OpsHook));
     h.add_site("assets_ops", Arc::new(ops::MaintenanceSite));
 }
 

@@ -12,6 +12,24 @@ modules:
     order: 62
     items: [MaintenanceRequest, EquipmentLockout, AssetMeter, ConditionRule, CalibrationRecord, FailureCode]
 
+overlays:
+  - entity: Device
+    ops:
+      - op: add_action
+        action:
+          name: lock_out
+          label: Lock Out
+          permission: read
+          roles: [Maintenance Technician, Maintenance Planner]
+          params:
+            - {name: reason, label: Why, type: data, required: true}
+            - {name: permit, label: Work Permit, type: data}
+            - {name: request, label: Maintenance Request, type: link, to: MaintenanceRequest}
+          contract:
+            effect: transactional_action
+            returns: {type: object, properties: {id: {type: string, format: uuid, "x-ferrum-link": EquipmentLockout}}}
+            completion: "The equipment is in maintenance and a lockout records who locked it out and why; nothing can be sent to it until someone with the return to service authority returns it"
+
 roles:
   - name: Maintenance Technician
     description: Works on equipment, locks it out and records what was done. Cannot put it back into service.

@@ -7,7 +7,8 @@
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
 use ferrum_domain::util::{id, s, sys};
-use ferrum_kernel::{Ctx, Doc, Error, Kernel, Result, Site, SiteRequest, SiteResponse, Tx, audit};
+use ferrum_kernel::capability::Invocation;
+use ferrum_kernel::{Ctx, Doc, DocHook, Error, HookCtx, Kernel, Result, Site, SiteRequest, SiteResponse, Tx, audit};
 use ferrum_ops::contract::Lifecycle;
 use ferrum_ops::devices;
 use rust_decimal::Decimal;
@@ -223,8 +224,42 @@ pub async fn watch(k: &Kernel, tenant: Uuid) -> Result<()> {
     Ok(())
 }
 
+/// The operations behind lockouts and repairs: `lock_out` on a device, `return_to_service` on a
+/// lockout, `mark_repaired` on a request.
+pub struct OpsHook;
+
+#[async_trait]
+impl DocHook for OpsHook {
+    async fn action(&self, hc: &mut HookCtx<'_>, name: &str, doc: &Doc, params: &Value) -> Result<Option<Value>> {
+        // Hooks on another package's entity run in every workspace: only where this one is installed.
+        if hc.ctx.schema.entity("EquipmentLockout").is_none() {
+            return Ok(None);
+        }
+        let me = id(doc, "id").ok_or_else(|| Error::internal("record without id"))?;
+        let text = |k: &str| params.get(k).and_then(Value::as_str).map(str::to_string);
+        let link = |k: &str| params.get(k).and_then(Value::as_str).and_then(|v| v.parse::<Uuid>().ok());
+        match (hc.entity.def.name.as_str(), name) {
+            ("Device", "lock_out") => {
+                let l = Lock { device: me, reason: text("reason").unwrap_or_default(), permit: text("permit"), request: link("request") };
+                lock(hc.kernel, hc.ctx, hc.tx, &l).await.map(Some)
+            }
+            ("EquipmentLockout", "return_to_service") => {
+                return_to_service(hc.kernel, hc.ctx, hc.tx, me, &text("note").unwrap_or_default()).await?;
+                Ok(Some(json!({"returned": true})))
+            }
+            ("MaintenanceRequest", "mark_repaired") => {
+                let r = Repaired { work_done: text("work_done").unwrap_or_default(), failure_code: link("failure_code"), root_cause: text("root_cause") };
+                repaired(hc.kernel, hc.ctx, hc.tx, me, &r).await?;
+                Ok(Some(json!({"repaired": true})))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
 /// Endpoints under `/api/app/assets_ops/`: `POST /lockouts`, `/lockouts/{id}/return`,
-/// `/requests/{id}/repaired`.
+/// `/requests/{id}/repaired`. Each runs its operation through the gate, as the caller, under the
+/// request's `idempotency-key` (or one of its own).
 pub struct MaintenanceSite;
 
 #[async_trait]
@@ -235,25 +270,30 @@ impl Site for MaintenanceSite {
         let segments: Vec<&str> = path.split('/').collect();
         let uuid = |v: &str| v.parse::<Uuid>().map_err(|_| Error::NotFound("record".into()));
         let body = || serde_json::from_slice::<Value>(&req.body).map_err(|e| Error::invalid(e.to_string()));
-        let mut tx = k.db.tenant_tx(ctx.tenant).await?;
-        let answer = match (req.method.as_str(), segments.as_slice()) {
+        let key = req.headers.get("idempotency-key").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| Uuid::now_v7().to_string());
+        let (capability, record, params) = match (req.method.as_str(), segments.as_slice()) {
             ("POST", ["lockouts"]) => {
                 let l: Lock = serde_json::from_value(body()?).map_err(|e| Error::invalid(e.to_string()))?;
-                lock(k, &ctx, &mut tx, &l).await?
+                ("assets_ops.device.lock_out", l.device, json!({"reason": l.reason, "permit": l.permit, "request": l.request}))
             }
             ("POST", ["lockouts", id, "return"]) => {
                 let note = body()?.get("note").and_then(Value::as_str).unwrap_or_default().to_string();
-                return_to_service(k, &ctx, &mut tx, uuid(id)?, &note).await?;
-                json!({"returned": true})
+                ("assets_ops.equipment_lockout.return_to_service", uuid(id)?, json!({"note": note}))
             }
             ("POST", ["requests", id, "repaired"]) => {
                 let r: Repaired = serde_json::from_value(body()?).map_err(|e| Error::invalid(e.to_string()))?;
-                repaired(k, &ctx, &mut tx, uuid(id)?, &r).await?;
-                json!({"repaired": true})
+                (
+                    "assets_ops.maintenance_request.mark_repaired",
+                    uuid(id)?,
+                    json!({"work_done": r.work_done, "failure_code": r.failure_code, "root_cause": r.root_cause}),
+                )
             }
             _ => return Err(Error::NotFound("route".into())),
         };
-        tx.commit().await?;
-        Ok(SiteResponse::json(200, &answer))
+        // Empty parameters are left out: the operation reads a missing one as empty.
+        let params: serde_json::Map<String, Value> =
+            params.as_object().into_iter().flatten().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let done = k.invoke(&ctx, Invocation::new(capability, json!({"id": record, "params": params})).key(key)).await?;
+        Ok(SiteResponse::json(200, &done.result))
     }
 }
