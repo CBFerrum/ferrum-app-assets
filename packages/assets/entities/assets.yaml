@@ -123,6 +123,17 @@
     - {name: disposal, type: link, to: AssetDisposal, read_only: true, no_copy: true}
     - {name: posting_error, type: text, read_only: true, no_copy: true}
 
+- name: AssetPurchase
+  label: Additional Purchase
+  kind: child
+  fields:
+    - {name: purchase_invoice, type: link, to: PurchaseInvoice, required: true, read_only: true, in_list: true}
+    - {name: purchase_invoice_item, type: data, required: true, read_only: true, hidden: true}
+    - {name: amount, type: currency, required: true, read_only: true, in_list: true}
+    - {name: added_on, type: date, read_only: true, in_list: true, description: "The invoice's posting date"}
+    - {name: in_service, type: check, read_only: true, description: "Added while the asset was in service: depreciated over the periods that were left"}
+    - {name: units_then, type: int, read_only: true, hidden: true, description: "The asset's quantity when the line was added (a split changes it)"}
+
 - name: Asset
   label: Asset
   kind: document
@@ -150,10 +161,11 @@
     - {name: end_of_life_date, type: date, label: End of Life}
     - {name: purchase_date, type: date, required: true, in_filter: true}
     - {name: available_for_use_date, type: date, required: true, description: Depreciation starts here (default the purchase date)}
-    - {name: gross_purchase_amount, type: currency, currency: currency, required: true, min: "0"}
+    - {name: gross_purchase_amount, type: currency, currency: currency, required: true, min: "0", description: "What its invoices booked: the first line and every additional purchase"}
     - {name: is_existing_asset, type: check, in_filter: true, description: "Its cost is already in the books (opening balance or a journal entry). Other assets come from a purchase invoice"}
     - {name: purchase_invoice, type: link, to: PurchaseInvoice, read_only: true, in_filter: true}
     - {name: purchase_invoice_item, type: data, read_only: true, hidden: true}
+    - {name: additional_purchases, type: table, of: AssetPurchase, read_only: true, no_copy: true, label: Additional Purchases, description: "Invoice lines whose cost was added to this asset after its first"}
     - {name: opening_accumulated_depreciation, type: currency, currency: currency, min: "0", visible_if: "doc.is_existing_asset", description: Depreciation booked before this asset was registered}
     - {name: opening_number_of_booked_depreciations, type: int, min: 0, default: 0, visible_if: "doc.is_existing_asset", description: Depreciation periods already behind it}
     - {name: calculate_depreciation, type: check, default: true, description: Off for assets that do not depreciate (land)}
@@ -195,7 +207,7 @@
   form:
     - {label: Asset, fields: [asset_name, item, asset_category, company, currency, location, custodian, expected_return_date, cost_center, asset_quantity, status]}
     - {label: Identity, fields: [serial_number, manufacturer, model_number, warranty_expiry_date, end_of_life_date]}
-    - {label: Purchase, fields: [purchase_date, available_for_use_date, gross_purchase_amount, is_existing_asset, purchase_invoice, opening_accumulated_depreciation, opening_number_of_booked_depreciations]}
+    - {label: Purchase, fields: [purchase_date, available_for_use_date, gross_purchase_amount, is_existing_asset, purchase_invoice, additional_purchases, opening_accumulated_depreciation, opening_number_of_booked_depreciations]}
     - {label: Depreciation, fields: [calculate_depreciation, depreciation_method, total_number_of_depreciations, frequency_of_depreciation, rate_of_depreciation, depreciation_table, total_estimated_units, usage_unit, start_convention, depreciation_start_date, salvage_value, schedule]}
     - {label: Finance Books, collapsible: true, fields: [finance_books, book_schedule]}
     - {label: Values, fields: [total_asset_cost, additional_asset_cost, value_adjustments, carried_cost, accumulated_depreciation, value_after_depreciation, next_depreciation_date, disposal, disposal_date, split_from, transferred_from]}

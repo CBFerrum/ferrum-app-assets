@@ -729,6 +729,8 @@ pub(crate) async fn split(k: &Kernel, ctx: &Ctx, tx: &mut Tx, asset: Uuid, qty: 
         }
     }
     set(&mut new, "id", Uuid::now_v7().to_string());
+    // The invoice lines added to the asset stay with it as its history; their cost was divided above.
+    set(&mut new, "additional_purchases", json!([]));
     set(&mut new, "asset_quantity", qty);
     set(&mut new, "split_from", asset.to_string());
     set(&mut new, "version", 1);
@@ -1201,29 +1203,122 @@ fn preview(doc: &mut Doc, precision: u32) {
 /// asset's fixed asset account, on its available-for-use date.
 async fn capitalize(hc: &mut HookCtx<'_>, doc: &Doc) -> Result<()> {
     let (Some(pi), Some(line)) = (id(doc, "purchase_invoice"), id(doc, "purchase_invoice_item")) else { return Ok(()) };
-    let inv = get(hc.kernel, hc.ctx, hc.tx, "PurchaseInvoice", pi).await?;
-    if inv.get("docstatus").and_then(Value::as_i64) != Some(1) {
-        return Err(Error::field("purchase_invoice", format!("purchase invoice {} is not submitted", named(&inv))));
+    // The first line carries what the additional purchases did not add.
+    let added = rows(doc, "additional_purchases");
+    let mut lines = vec![(pi, line, d(doc, "gross_purchase_amount") - added.iter().map(|r| d(r, "amount")).sum::<Decimal>())];
+    for r in &added {
+        if let (Some(pi), Some(line)) = (id(r, "purchase_invoice"), id(r, "purchase_invoice_item")) {
+            lines.push((pi, line, d(r, "amount")));
+        }
     }
-    let row =
-        rows(&inv, "items").into_iter().find(|r| id(r, "id") == Some(line)).ok_or_else(|| Error::invalid("the purchase invoice line of this asset is gone"))?;
-    let booked_to = id(&row, "expense_account").ok_or_else(|| Error::invalid("the purchase invoice line has no account"))?;
     let fixed_asset = id(doc, "fixed_asset_account").ok_or_else(|| Error::internal("asset without fixed asset account"))?;
-    if booked_to == fixed_asset {
+    let co = company(hc.kernel, hc.ctx, hc.tx, id(doc, "company").unwrap_or_default()).await?;
+    let cc = id(doc, "cost_center");
+    let mut moved = Vec::new();
+    for (pi, line, amount) in lines {
+        let inv = get(hc.kernel, hc.ctx, hc.tx, "PurchaseInvoice", pi).await?;
+        if inv.get("docstatus").and_then(Value::as_i64) != Some(1) {
+            return Err(Error::field("purchase_invoice", format!("purchase invoice {} is not submitted", named(&inv))));
+        }
+        let row = rows(&inv, "items")
+            .into_iter()
+            .find(|r| id(r, "id") == Some(line))
+            .ok_or_else(|| Error::invalid("the purchase invoice line of this asset is gone"))?;
+        let booked_to = id(&row, "expense_account").ok_or_else(|| Error::invalid("the purchase invoice line has no account"))?;
+        if booked_to != fixed_asset && !amount.is_zero() {
+            moved.push(Line::new(fixed_asset, amount, &co.currency_code).cost_center(cc).remarks("Capitalized"));
+            moved.push(Line::new(booked_to, -amount, &co.currency_code).cost_center(cc).remarks("Capitalized"));
+        }
+    }
+    if moved.is_empty() {
         return Ok(());
     }
     let asset = id(doc, "id").ok_or_else(|| Error::internal("asset without id"))?;
-    let co = company(hc.kernel, hc.ctx, hc.tx, id(doc, "company").unwrap_or_default()).await?;
     let on = day(doc, "available_for_use_date").ok_or_else(|| Error::field("available_for_use_date", "is required"))?;
-    let amount = d(doc, "gross_purchase_amount");
-    let cc = id(doc, "cost_center");
     let mut entry = Entry::new(co.id, on, "Asset", asset, s(doc, "number").map(str::to_string));
     entry.memo = Some(format!("Capitalization of {} {}", named(doc), s(doc, "asset_name").unwrap_or_default()));
-    entry.lines = vec![
-        Line::new(fixed_asset, amount, &co.currency_code).cost_center(cc).remarks("Capitalized"),
-        Line::new(booked_to, -amount, &co.currency_code).cost_center(cc).remarks("Capitalized"),
-    ];
+    entry.lines = moved;
     ledger::post(hc.tx, hc.ctx, entry, co.precision).await?;
+    Ok(())
+}
+
+/// Adds an invoice line's cost (`line`, of submitted invoice `invoice`) to an asset that exists, in
+/// the invoice's submit: a draft's cost grows with it (and is moved out of capital work in progress
+/// when the asset is submitted); an asset in service books what is due by the invoice's date, then
+/// spreads the cost over the periods left. Kept as a row of the asset's additional purchases.
+pub(crate) async fn add_purchase(k: &Kernel, ctx: &Ctx, tx: &mut Tx, asset: Uuid, invoice: &Doc, line: &Doc, precision: u32) -> Result<()> {
+    let (mut doc, old) = open(k, ctx, tx, asset).await?;
+    let line_id = s(line, "id").unwrap_or_default().to_string();
+    let mut added = rows(&doc, "additional_purchases");
+    if added.iter().any(|r| s(r, "purchase_invoice_item") == Some(line_id.as_str())) {
+        return Err(Error::internal(format!("this invoice line is already part of asset {}", named(&doc))));
+    }
+    let amount = d(line, "base_net_amount");
+    let on = day(invoice, "posting_date").ok_or_else(|| Error::field("posting_date", "is required"))?;
+    let mut row =
+        obj(json!({"id": Uuid::now_v7().to_string(), "purchase_invoice": invoice.get("id"), "purchase_invoice_item": line_id, "amount": money(amount),
+                             "added_on": on.to_string(), "in_service": false, "units_then": int(&doc, "asset_quantity")}));
+    let gross = d(&doc, "gross_purchase_amount") + amount;
+    match doc.get("docstatus").and_then(Value::as_i64) {
+        Some(0) => {
+            // A new row of a draft gets its id from the save.
+            row.remove("id");
+            added.push(row);
+            let mut patch = Doc::new();
+            patch.insert("gross_purchase_amount".into(), money(gross));
+            patch.insert("additional_purchases".into(), Value::Array(added.into_iter().map(Value::Object).collect()));
+            k.update_tx(&elevated(ctx), tx, "Asset", asset, patch, None).await?;
+            Ok(())
+        }
+        _ => {
+            in_service(&doc)?;
+            if id(line, "expense_account") != id(&doc, "fixed_asset_account") {
+                return Err(Error::invalid(format!("asset {} went into service meanwhile; submit the invoice again", named(&doc))));
+            }
+            book_until(k, ctx, tx, &mut doc, on).await?;
+            set(&mut row, "in_service", true);
+            added.push(row);
+            set(&mut doc, "additional_purchases", Value::Array(added.into_iter().map(Value::Object).collect()));
+            set(&mut doc, "gross_purchase_amount", money(gross));
+            replan(tx, ctx, &mut doc, amount, precision).await?;
+            save(k, ctx, tx, doc, &old, None).await?;
+            Ok(())
+        }
+    }
+}
+
+/// Takes back what a cancelled invoice (`invoice`) added to an asset: its rows go, the cost falls
+/// by them, and an asset in service spreads what is left again.
+pub(crate) async fn take_purchase(k: &Kernel, ctx: &Ctx, tx: &mut Tx, asset: Uuid, invoice: Uuid, precision: u32) -> Result<()> {
+    let (mut doc, old) = open(k, ctx, tx, asset).await?;
+    let (gone, kept): (Vec<Doc>, Vec<Doc>) = rows(&doc, "additional_purchases").into_iter().partition(|r| id(r, "purchase_invoice") == Some(invoice));
+    let amount: Decimal = gone.iter().map(|r| d(r, "amount")).sum();
+    if gone.is_empty() {
+        return Ok(());
+    }
+    let gross = d(&doc, "gross_purchase_amount") - amount;
+    let kept = Value::Array(kept.into_iter().map(Value::Object).collect());
+    match doc.get("docstatus").and_then(Value::as_i64) {
+        Some(0) => {
+            let mut patch = Doc::new();
+            patch.insert("gross_purchase_amount".into(), money(gross));
+            patch.insert("additional_purchases".into(), kept);
+            k.update_tx(&elevated(ctx), tx, "Asset", asset, patch, None).await?;
+        }
+        _ => {
+            if id(&doc, "disposal").is_some() {
+                return Err(Error::invalid(format!(
+                    "asset {} was {}; cancel its disposal first",
+                    named(&doc),
+                    s(&doc, "status").unwrap_or("disposed of").to_lowercase()
+                )));
+            }
+            set(&mut doc, "additional_purchases", kept);
+            set(&mut doc, "gross_purchase_amount", money(gross));
+            replan(tx, ctx, &mut doc, -amount, precision).await?;
+            save(k, ctx, tx, doc, &old, None).await?;
+        }
+    }
     Ok(())
 }
 
@@ -1334,9 +1429,10 @@ impl DocHook for AssetHook {
         if errors.is_empty() { Ok(()) } else { Err(Error::Validation(errors)) }
     }
 
-    async fn after_save(&self, _hc: &mut HookCtx<'_>, doc: &Doc, old: Option<&Doc>) -> Result<()> {
-        // What the purchase invoice booked is what the asset carries.
-        if let Some(old) = old.filter(|o| id(o, "purchase_invoice").is_some()) {
+    async fn after_save(&self, hc: &mut HookCtx<'_>, doc: &Doc, old: Option<&Doc>) -> Result<()> {
+        // What the purchase invoice booked is what the asset carries (its later invoices add through
+        // the engine).
+        if let Some(old) = old.filter(|o| id(o, "purchase_invoice").is_some() && !hc.ctx.is_system) {
             for f in ["gross_purchase_amount", "asset_quantity", "company", "item", "purchase_date"] {
                 if old.get(f) != doc.get(f) {
                     return Err(Error::field(f, "comes from the purchase invoice and cannot be changed"));
@@ -1477,6 +1573,12 @@ impl DocHook for AssetHook {
                     "this asset carries part of purchase invoice {}; submit it, or cancel the invoice to remove its assets",
                     named(&inv)
                 )));
+            }
+        }
+        for pi in rows(doc, "additional_purchases").iter().filter_map(|r| id(r, "purchase_invoice")) {
+            let inv = get(hc.kernel, hc.ctx, hc.tx, "PurchaseInvoice", pi).await?;
+            if inv.get("docstatus").and_then(Value::as_i64) == Some(1) {
+                return Err(Error::invalid(format!("this asset carries purchase invoice {}; cancel that invoice first", named(&inv))));
             }
         }
         Ok(())

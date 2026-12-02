@@ -310,6 +310,12 @@ async fn scenario() {
     transfers_that_must_be_refused(&t, &s, &tr).await;
     submitting_twice_posts_once(&t, &s, &tr).await;
     three_units_cross_and_seven_stay(&t, &s, &tr).await;
+    let by = buying(&t, &s).await;
+    let boiler = a_draft_asset_collects_three_invoices(&t, &s, &by).await;
+    let (later, plan_before) = an_invoice_adds_cost_to_an_asset_in_service(&t, &s, &by, boiler).await;
+    cancelling_the_later_invoice_takes_it_back(&t, &s, boiler, later, &plan_before).await;
+    what_is_refused_when_adding(&t, &s, &tr, &by).await;
+    two_invoices_at_once(&t, &s, &by, boiler).await;
 }
 
 /// An asset already in the books, from `json` over the setup's defaults.
@@ -1176,4 +1182,174 @@ async fn the_register_follows(t: &T, s: &Setup, tr: &Trade, d: Uuid) {
     let out = ferrum_domain::reports::run(&t.k, &t.admin, "asset_disposal_gain_loss", &p).await.expect("disposals");
     let row = out["rows"].as_array().unwrap().iter().find(|r| r["disposal_id"] == json!(d.to_string())).cloned().expect("listed");
     assert_eq!(dec(&row["gain_or_loss"]), Decimal::ZERO);
+}
+
+/// A supplier, and boilers: a category that books purchases to capital work in progress, yearly.
+struct Buying {
+    supplier: Uuid,
+    boiler: Uuid,
+}
+
+async fn buying(t: &T, s: &Setup) -> Buying {
+    let plant = t.account(s.company, "Plant and Machinery").await;
+    let boilers = uid(&t
+        .insert(
+            "AssetCategory",
+            json!({"category_name": "Boilers", "total_number_of_depreciations": 5, "frequency_of_depreciation": 12, "start_convention": "Full First Period",
+                   "enable_cwip_accounting": true, "accounts": [{"company": s.company.to_string(), "fixed_asset_account": plant.to_string()}]}),
+        )
+        .await);
+    let products = t.find_one("ItemGroup", json!({"group_name": "Products"})).await;
+    let nos = t.find_one("Uom", json!({"uom_name": "Nos"})).await;
+    let boiler = uid(&t
+        .insert(
+            "Item",
+            json!({"item_code": "BOILER", "item_name": "boiler", "item_group": products["id"], "stock_uom": nos["id"], "is_stock_item": false,
+                   "fa_is_fixed_asset": true, "fa_asset_category": boilers.to_string()}),
+        )
+        .await);
+    let supplier = uid(&t.insert("Supplier", json!({"supplier_name": "Heat Works"})).await);
+    Buying { supplier, boiler }
+}
+
+/// One line of `rate` for a boiler; with `add_to`, added to that asset instead of drafting one.
+fn invoice(s: &Setup, by: &Buying, bill: &str, on: &str, rate: &str, add_to: Option<Uuid>) -> Value {
+    let mut line = json!({"item": by.boiler.to_string(), "qty": "1", "price_list_rate": rate});
+    match add_to {
+        Some(a) => line["fa_add_to_asset"] = json!(a.to_string()),
+        None => line["fa_asset_location"] = json!(s.location.to_string()),
+    }
+    json!({"company": s.company.to_string(), "supplier": by.supplier.to_string(), "bill_no": bill, "posting_date": on, "items": [line]})
+}
+
+async fn bought(t: &T, v: Value) -> Uuid {
+    let pi = uid(&t.insert("PurchaseInvoice", v).await);
+    t.submit("PurchaseInvoice", pi).await;
+    pi
+}
+
+/// A boiler of 50,000, its installation (4,000) and its freight (1,000) on three invoices: one draft
+/// of 55,000, moved out of capital work in progress in one entry when it is submitted.
+async fn a_draft_asset_collects_three_invoices(t: &T, s: &Setup, by: &Buying) -> Uuid {
+    let first = bought(t, invoice(s, by, "HW-1", "2025-04-10", "50000", None)).await;
+    let boiler = uid(&t.find_one("Asset", json!({"purchase_invoice": first.to_string()})).await);
+    let install = bought(t, invoice(s, by, "HW-2", "2025-04-12", "4000", Some(boiler))).await;
+    let freight = bought(t, invoice(s, by, "HW-3", "2025-04-12", "1000", Some(boiler))).await;
+    let draft = t.get("Asset", boiler).await;
+    assert_eq!((dec(&draft["gross_purchase_amount"]), rows(&draft, "additional_purchases").len(), draft["docstatus"].clone()), (n("55000"), 2, json!(0)));
+    let cwip = t.account(s.company, "Capital Work in Progress").await;
+    let invoices = [first, install, freight];
+    assert_eq!(t.gl_for(cwip, &invoices).await, n("55000"), "every line booked to capital work in progress");
+    t.submit("Asset", boiler).await;
+    assert_eq!(t.postings(boiler).await, 1, "one capitalization entry");
+    let mut all = invoices.to_vec();
+    all.push(boiler);
+    assert_eq!(t.gl_for(cwip, &all).await, Decimal::ZERO, "capital work in progress is back to zero");
+    assert_eq!(t.gl_for(t.account(s.company, "Plant and Machinery").await, &[boiler]).await, n("55000"));
+    boiler
+}
+
+/// 2,400 more on the boiler in service: the invoice books it to the boiler's own account, Assets posts
+/// nothing, the rest of the plan carries it.
+async fn an_invoice_adds_cost_to_an_asset_in_service(t: &T, s: &Setup, by: &Buying, boiler: Uuid) -> (Uuid, Vec<(String, Decimal, bool)>) {
+    t.upkeep().await;
+    let before = t.get("Asset", boiler).await;
+    let plan_before = plan(&before, None);
+    let v = invoice(s, by, "HW-4", "2026-03-31", "2400", Some(boiler));
+    let pi = uid(&t.insert("PurchaseInvoice", v).await);
+    let plant = t.account(s.company, "Plant and Machinery").await;
+    assert_eq!(rows(&t.get("PurchaseInvoice", pi).await, "items")[0]["expense_account"], json!(plant.to_string()), "the boiler's own fixed asset account");
+    t.submit("PurchaseInvoice", pi).await;
+    assert_eq!(t.postings(boiler).await, 1, "Assets posted nothing of its own");
+    let after = t.get("Asset", boiler).await;
+    assert_eq!(dec(&after["total_asset_cost"]), dec(&before["total_asset_cost"]) + n("2400"));
+    assert_eq!(unbooked(&after, None), unbooked(&before, None) + n("2400"), "the rows left carry it");
+    assert_eq!(unbooked(&after, None), dec(&after["value_after_depreciation"]) - dec(&after["salvage_value"]), "and end at salvage");
+    let row = &rows(&after, "additional_purchases")[2];
+    assert_eq!((dec(&row["amount"]), row["in_service"].clone()), (n("2400"), json!(true)));
+    let p: HashMap<String, String> =
+        [("company", s.company.to_string()), ("as_of", "2026-03-31".to_string())].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    let register = ferrum_domain::reports::run(&t.k, &t.admin, "fixed_asset_register", &p).await.expect("register");
+    let line = register["rows"].as_array().unwrap().iter().find(|r| r["asset_id"] == json!(boiler.to_string())).cloned().expect("listed");
+    assert_eq!(dec(&line["cost"]), t.gl_for(plant, &[boiler, pi]).await, "the register ties to the ledger");
+    (pi, plan_before)
+}
+
+async fn cancelling_the_later_invoice_takes_it_back(t: &T, s: &Setup, boiler: Uuid, pi: Uuid, plan_before: &[(String, Decimal, bool)]) {
+    t.cancel("PurchaseInvoice", pi).await;
+    let x = t.get("Asset", boiler).await;
+    assert_eq!((dec(&x["total_asset_cost"]), rows(&x, "additional_purchases").len()), (n("55000"), 2));
+    assert_eq!(plan(&x, None), plan_before, "the plan as it was");
+    assert_eq!(t.gl_for(t.account(s.company, "Plant and Machinery").await, &[pi]).await, Decimal::ZERO);
+}
+
+async fn what_is_refused_when_adding(t: &T, s: &Setup, tr: &Trade, by: &Buying) {
+    let try_ = |v: Value| async move { t.k.insert(&t.admin, "PurchaseInvoice", obj(v)).await };
+    let theirs = t
+        .insert(
+            "Asset",
+            asset(
+                s,
+                json!({"asset_name": "Their press", "company": tr.b.to_string(), "asset_category": tr.machinery.to_string(), "purchase_date": "2024-04-01",
+                       "gross_purchase_amount": "1000", "total_number_of_depreciations": 4}),
+            ),
+        )
+        .await;
+    let other = try_(invoice(s, by, "X-1", "2026-03-31", "100", Some(uid(&theirs)))).await;
+    assert!(matches!(other, Err(ref e) if validation(e, "another company")), "{other:?}");
+    let gone = machine(t, s, tr, "Old boiler", json!({})).await;
+    let scrap = uid(&t.insert("AssetDisposal", json!({"asset": gone.to_string(), "disposal_type": "Scrap", "disposal_date": "2025-06-30"})).await);
+    t.submit("AssetDisposal", scrap).await;
+    let scrapped = try_(invoice(s, by, "X-2", "2026-03-31", "100", Some(gone))).await;
+    assert!(matches!(scrapped, Err(ref e) if validation(e, "scrapped")), "{scrapped:?}");
+    let done = machine(t, s, tr, "Spent", json!({"opening_accumulated_depreciation": "12000", "opening_number_of_booked_depreciations": 4})).await;
+    let late = uid(&t.insert("PurchaseInvoice", invoice(s, by, "X-3", "2026-03-31", "100", Some(done))).await);
+    let no_periods = t.k.submit(&t.admin, "PurchaseInvoice", late, None).await;
+    assert!(matches!(no_periods, Err(ref e) if validation(e, "no depreciation periods left")), "{no_periods:?}");
+    let buyer = t.user("buyer@acme.test", "Purchase User").await;
+    let unseen = t.k.insert(&buyer, "PurchaseInvoice", obj(invoice(s, by, "X-4", "2026-03-31", "100", Some(done)))).await;
+    assert!(matches!(unseen, Err(ref e) if validation(e, "fa_add_to_asset")), "a buyer who cannot read the asset: {unseen:?}");
+
+    // A draft made by one invoice and added to by another.
+    let first = bought(t, invoice(s, by, "Y-1", "2025-05-01", "8000", None)).await;
+    let draft = uid(&t.find_one("Asset", json!({"purchase_invoice": first.to_string()})).await);
+    let second = bought(t, invoice(s, by, "Y-2", "2025-05-02", "500", Some(draft))).await;
+    let refused = t.k.cancel(&t.admin, "PurchaseInvoice", first, None).await;
+    assert!(matches!(refused, Err(Error::Invalid(ref m)) if m.contains("also carries invoice")), "{refused:?}");
+    let deleted = t.k.delete(&t.admin, "Asset", draft, None).await;
+    assert!(deleted.is_err(), "the draft stays while its invoices stand: {deleted:?}");
+    t.cancel("PurchaseInvoice", second).await;
+    assert_eq!(dec(&t.get("Asset", draft).await["gross_purchase_amount"]), n("8000"), "taken back from the draft");
+    let third = bought(t, invoice(s, by, "Y-3", "2025-05-03", "700", Some(draft))).await;
+    t.submit("Asset", draft).await;
+    let refused = t.k.cancel(&t.admin, "PurchaseInvoice", third, None).await;
+    assert!(matches!(refused, Err(Error::Invalid(ref m)) if m.contains("are submitted")), "{refused:?}");
+    let edit = t.k.update(&t.admin, "Asset", draft, obj(json!({"gross_purchase_amount": "1"})), None).await;
+    assert!(edit.is_err(), "a person still cannot change an invoice-made cost: {edit:?}");
+
+    // Added in service, then split: the cost was shared out.
+    let pair = machine(t, s, tr, "Pair of pumps", json!({"asset_quantity": 2})).await;
+    let added = bought(t, invoice(s, by, "Z-1", "2026-03-31", "1000", Some(pair))).await;
+    t.k.run_action(&t.admin, "Asset", pair, "split_asset", json!({"split_qty": 1})).await.expect("split");
+    let refused = t.k.cancel(&t.admin, "PurchaseInvoice", added, None).await;
+    assert!(matches!(refused, Err(Error::Invalid(ref m)) if m.contains("was split after")), "{refused:?}");
+}
+
+/// Two invoices adding to the boiler at once: the second waits for the first; both rows, both amounts.
+async fn two_invoices_at_once(t: &T, s: &Setup, by: &Buying, boiler: Uuid) {
+    let cost = dec(&t.get("Asset", boiler).await["gross_purchase_amount"]);
+    let one = uid(&t.insert("PurchaseInvoice", invoice(s, by, "W-1", "2026-03-31", "300", Some(boiler))).await);
+    let two = uid(&t.insert("PurchaseInvoice", invoice(s, by, "W-2", "2026-03-31", "200", Some(boiler))).await);
+    let mut first = t.k.db.tenant_tx(t.tenant).await.unwrap();
+    t.k.submit_tx(&t.admin, &mut first, "PurchaseInvoice", one, None).await.expect("the first");
+    let (k, admin) = (t.k.clone(), t.admin.clone());
+    let other = tokio::spawn(async move { k.submit(&admin, "PurchaseInvoice", two, None).await });
+    assert!(holds_up(&t.k, &mut first, &other).await, "the second waits for the boiler");
+    first.commit().await.unwrap();
+    other.await.unwrap().expect("the second");
+    let x = t.get("Asset", boiler).await;
+    assert_eq!(dec(&x["gross_purchase_amount"]), cost + n("500"));
+    let mine: Vec<Value> = rows(&x, "additional_purchases").iter().map(|r| r["purchase_invoice"].clone()).collect();
+    assert!(mine.contains(&json!(one.to_string())) && mine.contains(&json!(two.to_string())), "{mine:?}");
+    assert_eq!(unbooked(&x, None), dec(&x["value_after_depreciation"]) - dec(&x["salvage_value"]));
 }

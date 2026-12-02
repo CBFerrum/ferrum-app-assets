@@ -25,7 +25,8 @@ overlays:
     ops:
       - {op: add_field, field: {name: fa_is_fixed_asset, type: check, label: Is Fixed Asset, description: "Set from the item; the line is booked to the category's fixed asset (or CWIP) account and drafts assets on submit"}}
       - {op: add_field, field: {name: fa_asset_category, type: link, to: AssetCategory, label: Asset Category, visible_if: "doc.fa_is_fixed_asset", required_if: "doc.fa_is_fixed_asset"}}
-      - {op: add_field, field: {name: fa_asset_location, type: link, to: Location, label: Asset Location, link_filters: {is_group: false}, visible_if: "doc.fa_is_fixed_asset", required_if: "doc.fa_is_fixed_asset"}}
+      - {op: add_field, field: {name: fa_asset_location, type: link, to: Location, label: Asset Location, link_filters: {is_group: false}, visible_if: "doc.fa_is_fixed_asset", required_if: "doc.fa_is_fixed_asset && doc.fa_add_to_asset == null"}}
+      - {op: add_field, field: {name: fa_add_to_asset, type: link, to: Asset, label: Add to Asset, visible_if: "doc.fa_is_fixed_asset", description: "An asset of this company that exists already: the line adds to its cost instead of making a new asset"}}
   - entity: SalesInvoiceItem
     ops:
       - {op: add_field, field: {name: fa_asset_disposal, type: link, to: AssetDisposal, label: Asset Disposal, read_only: true, description: "Sells the disposal's asset: the line is credited to its fixed asset account and the gain or loss is booked on submit"}}
