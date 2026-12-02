@@ -225,7 +225,7 @@ pub async fn watch(k: &Kernel, tenant: Uuid) -> Result<()> {
 }
 
 /// The operations behind lockouts and repairs: `lock_out` on a device, `return_to_service` on a
-/// lockout, `mark_repaired` on a request.
+/// lockout, `mark_repaired` on a request. Who may run each is the role each function asks for.
 pub struct OpsHook;
 
 #[async_trait]

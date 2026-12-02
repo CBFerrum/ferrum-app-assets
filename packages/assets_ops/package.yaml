@@ -1,5 +1,5 @@
 package: assets_ops
-version: 0.1.0
+version: 0.2.0
 label: Equipment Maintenance
 description: Lockout, meter and condition triggers, failure codes, calibration and return to service
 depends: [assets, ops]
@@ -20,7 +20,6 @@ overlays:
           name: lock_out
           label: Lock Out
           permission: read
-          roles: [Maintenance Technician, Maintenance Planner]
           params:
             - {name: reason, label: Why, type: data, required: true}
             - {name: permit, label: Work Permit, type: data}

@@ -114,7 +114,6 @@
     - name: return_to_service
       label: Return to Service
       permission: read
-      roles: [Return to Service Authority]
       condition: "doc.status == 'Locked'"
       params:
         - {name: note, label: What You Checked, type: text, required: true}
