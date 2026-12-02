@@ -250,4 +250,8 @@
         - {name: model_number, label: Model, type: data}
         - {name: warranty_expiry_date, label: Warranty Ends, type: date}
         - {name: end_of_life_date, label: End of Life, type: date}
+      contract:
+        effect: transactional_action
+        returns: {type: object, properties: {message: {type: string}}}
+        completion: "The asset's serial number, maker, model, warranty end and end of life hold the values given: a field left out is unchanged, an empty one is cleared; nothing it booked changes"
   list: {columns: [number, asset_name, asset_category, location, value_after_depreciation, status], sort: created_at desc}

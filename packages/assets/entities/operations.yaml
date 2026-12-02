@@ -218,5 +218,13 @@
   rules:
     - {name: positive_sale, check: "doc.disposal_type != 'Sell' || doc.sale_amount > 0.0", message: "Enter the sale amount"}
   actions:
-    - {name: make_sales_invoice, label: Create Sales Invoice, docstatus: [0], permission: write, condition: "doc.disposal_type == 'Sell'"}
+    - name: make_sales_invoice
+      label: Create Sales Invoice
+      docstatus: [0]
+      permission: write
+      condition: "doc.disposal_type == 'Sell'"
+      contract:
+        effect: transactional_action
+        returns: {type: object, properties: {entity: {type: string}, id: {type: string, format: uuid, "x-ferrum-link": SalesInvoice}, number: {type: string}}}
+        completion: "A draft sales invoice sells the disposal's asset to its customer at its price, credited to the asset's fixed asset account, and the disposal names it; asked again while it is a draft, the same invoice is returned. Submitting it completes the sale"
   list: {columns: [number, asset, disposal_type, disposal_date, gain_or_loss], sort: disposal_date desc}

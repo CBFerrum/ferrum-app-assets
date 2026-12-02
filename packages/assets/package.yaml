@@ -16,7 +16,16 @@ overlays:
       - {op: add_field, field: {name: fa_capital_work_in_progress_account, type: link, to: Account, label: Capital Work in Progress Account, link_filters: {is_group: false}}}
       - {op: add_field, field: {name: fa_disposal_account, type: link, to: Account, label: Gain/Loss on Asset Disposal Account, link_filters: {is_group: false}}}
       - {op: add_field, field: {name: fa_depreciation_cost_center, type: link, to: CostCenter, label: Depreciation Cost Center, link_filters: {is_group: false}, description: Default cost center of new assets}}
-      - {op: add_action, action: {name: setup_asset_accounts, label: Create Asset Accounts, permission: write, confirm: "Create the standard fixed asset accounts (CWIP, accumulated depreciation, depreciation, disposal gain/loss) for this company?"}}
+      - op: add_action
+        action:
+          name: setup_asset_accounts
+          label: Create Asset Accounts
+          permission: write
+          confirm: "Create the standard fixed asset accounts (CWIP, accumulated depreciation, depreciation, disposal gain/loss) for this company?"
+          contract:
+            effect: transactional_action
+            returns: {type: object, properties: {linked: {type: integer}, message: {type: string}}}
+            completion: "The company has its capital work in progress, accumulated depreciation, depreciation and disposal gain or loss accounts, made where missing and set as its defaults; accounts already set are kept"
   - entity: Item
     ops:
       - {op: add_field, field: {name: fa_is_fixed_asset, type: check, label: Is Fixed Asset, in_filter: true, description: Bought and tracked as an asset; never a stock item}}
