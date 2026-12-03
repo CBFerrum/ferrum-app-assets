@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.9.0
+
+Needs the same platform as 0.8.0. Package `assets` 0.6.0 (new fields, two new child tables `AssetPurchase` and
+`AssetRepairLabour`, no data to move), `assets_ops` 0.2.0 and the Equipment Maintenance connector 0.2.0. Interface
+rebuilt with Ferrum-Frontend 54efefb.
+
+- **A split after a value change.** A grouped asset is split whatever changed its value before: the part carries its
+  share of the capitalized repairs and value adjustments as a figure of its own (Carried at a Split, and a finance
+  book's own on its row), the asset it left the same amount negative, so the two add up to exactly what the one was
+  in every book. A repair or adjustment shared out that way cannot be cancelled any more.
+- **Disposal of some units in one step.** A disposal names how many units leave; submitting it splits them off and
+  disposes of that part in the same transaction. A sale goes through its invoice as before.
+- **Transfer to another company.** A disposal of type Transfer closes the asset in one company at its net book value
+  and continues it in another company of the same currency, both entries in one transaction against a transfer
+  account in each: no gain or loss, each finance book with its own value, the plan going on over the periods left.
+  The new asset is made with the caller's own rights in the receiving company. Cancelling undoes both sides.
+- **One asset from several invoices.** A purchase invoice line can add its cost to an asset that exists (Add to
+  Asset): to a draft its first invoice made, moved out of capital work in progress in one entry when the asset is
+  submitted, or to an asset in service, booked by the invoice to the asset's own account and spread over the periods
+  left. Cancelling the invoice takes it back, unless the asset was split since.
+- **Labour and downtime on a repair.** Technicians' hours at a rate, costed to the cent and part of what a
+  capitalized repair adds (also in the register); the hours an asset was down. A maintenance request opens its
+  repair (Open a Repair). Technicians' addresses are found by a personal-data request and kept as cost records.
+- **The asset page** records usage, asks how many units of a grouped asset leave, and transfers an asset to another
+  company; a Units column shows usage in the schedule. Names of slices 0.6 to 0.9 in Arabic and Hindi
+  (machine-made, to be reviewed by native speakers).
+- **One path for people and agents.** Edit Details, Create Sales Invoice, Create Asset Accounts and Split Asset carry
+  their contracts; locking equipment out, returning it to service and marking a request repaired are declared
+  operations (Lock Out on a device, Return to Service, Mark Repaired), and the maintenance routes run them through
+  the gate.
+- **Reports keep to what the caller may read.** A report refuses to group or filter by a field the caller cannot
+  read and leaves out its columns.
+
 ## 0.8.0
 
 Needs the same platform as 0.7.0. Package `assets` 0.5.0: two new tables (`DepreciationTable` and its rows) and new

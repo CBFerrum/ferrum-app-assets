@@ -7,7 +7,7 @@
 
 <br>
 
-[![Version](https://img.shields.io/badge/version-0.8.0-475569?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.9.0-475569?style=flat-square)](CHANGELOG.md)
 [![Licence: AGPL-3.0](https://img.shields.io/badge/licence-AGPL--3.0-blue?style=flat-square)](LICENSE)
 [![Ferrum platform](https://img.shields.io/badge/runs%20on-Ferrum-2f5bea?style=flat-square)](https://github.com/CBFerrum/Ferrum)
 ![Rust](https://img.shields.io/badge/Rust-server-b7410e?style=flat-square&logo=rust)
@@ -48,7 +48,7 @@ the same books as Ferrum ERP.
 
 | | |
 |---|---|
-| 📦 **Version** | `0.8.0`; the Equipment Maintenance connector `0.1.0`; the United States depreciation tables `0.1.0` |
+| 📦 **Version** | `0.9.0`; the Equipment Maintenance connector `0.2.0`; the United States depreciation tables `0.1.0` |
 | 🖥️ **Kind** | Own interface at `/assets/` (overview, an asset's page, verifying a room); every other record in Ferrum's records frame |
 | 🧱 **What it adds** | 3 packages; 17 entities and 8 line tables; 5 roles of its own (2 in Assets, 3 in Equipment Maintenance) and read access for ERP's Accounts Manager; 5 reports; 2 menus; fields on Company, Item, Account, purchase and sales invoice lines and journal entries |
 | 🔗 **Depends on** | Ferrum platform `>=0.4.0, <0.5` and ERP `>=0.1`; the connector also needs Assets `>=0.2` and Operations `>=0.1` |
@@ -383,10 +383,10 @@ Fixed Assets, Odoo (Assets and Maintenance) and ERPNext, the usual choices for a
 | Depreciation posted to the ledger by itself | ✅ | ✅ | ✅ | 🟡 | ✅ | ✅ |
 | Assets made from purchase invoices | ✅ | ✅ | ✅ | 🟡 | ✅ | ✅ |
 | Capital work in progress | ✅ | ✅ | ✅ | 🟡 | 🟡 | ✅ |
-| One asset from several invoices | ❌ | ✅ | ✅ | 🟡 | ✅ | ✅ |
+| One asset from several invoices | ✅ | ✅ | ✅ | 🟡 | ✅ | ✅ |
 | Revaluation and impairment | ✅ | ✅ | ✅ | 🟡 | ✅ | ✅ |
 | Split a grouped asset | ✅ | ✅ | ✅ | 🟡 | 🟡 | ✅ |
-| Partial disposal and transfer to another company | 🟡 ² | ✅ | ✅ | ✅ | 🟡 | 🟡 |
+| Partial disposal and transfer to another company | ✅ ² | ✅ | ✅ | ✅ | 🟡 | 🟡 |
 | Sale and scrap with gain or loss per book | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Lease accounting (IFRS 16, ASC 842) | ❌ | ✅ | ✅ | 🟡 | ❌ | ❌ |
 | Custody history with due-back dates | ✅ | 🟡 | 🟡 | 🟡 | ❌ | ✅ |
@@ -402,9 +402,10 @@ Fixed Assets, Odoo (Assets and Maintenance) and ERPNext, the usual choices for a
 | Open source | ✅ | ❌ | ❌ | ❌ | 🟡 | ✅ |
 | No per-user licence fee | ✅ | ❌ | ❌ | ❌ | 🟡 | ✅ |
 
-<sub>¹ Pro-rata by days, a full first period, mid-month or half year, each book its own. ² A grouped asset is split, then one part disposed of; no transfer
-between companies. ³ With the Equipment Maintenance connector and Ferrum's Operations app. ⁴ Requests, logs and
-repairs, without planned labour, reserved spares or downtime taken off a workstation's capacity. For the leaders,
+<sub>¹ Pro-rata by days, a full first period, mid-month or half year, each book its own. ² Some units of a grouped asset in one disposal; a transfer to another company of the same currency at net book
+value. ³ With the Equipment Maintenance connector and Ferrum's Operations app. ⁴ Requests open repairs
+with labour and downtime; spares are not reserved (ERP reserves stock only for sales orders) and downtime is not taken
+off a workstation's capacity (workstations are ERP's add-on, which offers no operation for it). For the leaders,
 🟡 means partly, or through another edition, module or partner product.</sub>
 
 ### 🏆 Where Ferrum Assets stands out
@@ -419,8 +420,8 @@ repairs, without planned labour, reserved spares or downtime taken off a worksta
 
 - 🧮 Mid-quarter and mid-month tax tables, and other countries' tables (records, no code needed).
 - 📄 Lease accounting under IFRS 16 and ASC 842.
-- 🏢 Partial disposal, transfer between companies and composite assets from several invoices.
-- 🛠️ Full maintenance work orders with labour, spare parts and downtime.
+- 🏢 Transfers between companies of different currencies.
+- 🛠️ Reserved spare parts and downtime off a workstation's capacity.
 
 > [!NOTE]
 > Leader columns are from public product information as of November 2026 and may change.
@@ -429,6 +430,7 @@ repairs, without planned labour, reserved spares or downtime taken off a worksta
 
 ### ✅ Recently shipped
 
+- [x] **0.9.0** A split after a value change, disposal of some units, transfer to another company, one asset from several invoices, labour and downtime on repairs.
 - [x] **0.8.0** Depreciation by a table, and the United States' half-year tables as records.
 - [x] **0.7.0** Sum of years digits and units of production, with Record Usage.
 - [x] **0.6.0** Mid-month and half-year conventions, at the start and at disposal; the register counts a repair's parts; a split leaves each plan exact.
@@ -448,8 +450,7 @@ repairs, without planned labour, reserved spares or downtime taken off a worksta
 - [ ] More countries' tax depreciation tables (India's block of assets and others) as records.
 
 **The asset's life**
-- [ ] One asset capitalised from several invoices or from stock.
-- [ ] Partial disposal and transfer of an asset to another company.
+- [ ] One asset capitalised from stock.
 - [ ] A revaluation surplus kept in equity and moved to retained earnings.
 
 ### 🔭 Later
