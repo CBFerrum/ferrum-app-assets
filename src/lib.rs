@@ -136,6 +136,50 @@ mod tests {
     }
 
     #[test]
+    fn every_operation_is_classified_for_agents() {
+        use ferrum_meta::agents::Decides;
+        let mut pkgs = ferrum_domain::packages().expect("platform packages");
+        pkgs.extend(ferrum_app_erp::packages().expect("ERP's packages"));
+        pkgs.extend(ferrum_ops::packages().expect("Operations' packages"));
+        pkgs.extend(super::packages().expect("app packages parse"));
+        let cat = ferrum_meta::Catalog::from_packages(pkgs).expect("they validate together");
+        let all: Vec<String> = cat.packages().map(|p| p.name().to_string()).collect();
+        let schema = ferrum_meta::effective::build(&cat, &all, &[], 1).expect("effective schema with every package");
+        let entity = |name: &str| schema.entity(name).unwrap_or_else(|| panic!("{name} is an entity")).def.clone();
+        for name in [
+            "Location",
+            "AssetCategory",
+            "Asset",
+            "AssetMovement",
+            "AssetVerification",
+            "AssetValueAdjustment",
+            "AssetRepair",
+            "AssetMaintenance",
+            "AssetMaintenanceLog",
+            "AssetDisposal",
+            "FailureCode",
+            "AssetMeter",
+            "ConditionRule",
+            "MaintenanceRequest",
+            "EquipmentLockout",
+            "CalibrationRecord",
+        ] {
+            assert!(entity(name).agent.is_some(), "{name} says what an agent's change of it moves and decides");
+        }
+        for (on, action) in
+            [("Asset", "split_asset"), ("Asset", "update_details"), ("AssetDisposal", "make_sales_invoice"), ("Company", "setup_asset_accounts")]
+        {
+            let def = entity(on);
+            let a = def.actions.iter().find(|a| a.name == action).unwrap_or_else(|| panic!("{on}.{action} is an action"));
+            assert!(a.contract.as_ref().and_then(|c| c.agent.as_ref()).is_some(), "{on}.{action} says what an agent's call moves and decides");
+        }
+        // Postings, disposals, transfers and a safety lock are a person's decision: opening one to agents fails here.
+        for name in ["Asset", "AssetValueAdjustment", "AssetDisposal", "EquipmentLockout"] {
+            assert_eq!(entity(name).agent.and_then(|a| a.decides), Some(Decides::All(true)), "{name} is a person's decision");
+        }
+    }
+
+    #[test]
     fn the_interface_is_a_release_the_platform_takes() {
         let m = ferrum_apps::AppManifest::parse(MANIFEST).expect("app.yaml");
         assert_eq!(m.routes(), vec![("assets".to_string(), vec![])]);

@@ -3,6 +3,7 @@
   kind: master
   module: equipment_maintenance
   title_field: code
+  agent: {money: false, decides: false, sends: false}
   fields:
     - {name: code, type: data, required: true, unique: true, in_list: true}
     - {name: description, type: data, in_list: true}
@@ -16,6 +17,7 @@
   module: equipment_maintenance
   title_field: meter_name
   description: Running hours, cycles or distance, read from a device. Service falls due by use, not the calendar.
+  agent: {money: false, decides: false, sends: false}
   fields:
     - {name: asset, type: link, to: Asset, in_list: true, in_filter: true}
     - {name: meter_name, type: data, required: true, in_list: true}
@@ -34,6 +36,7 @@
   module: equipment_maintenance
   title_field: rule_name
   description: A value out of its range for long enough opens a request. Missing data is never a condition.
+  agent: {money: false, decides: false, sends: false}
   fields:
     - {name: rule_name, type: data, required: true, in_list: true}
     - {name: asset, type: link, to: Asset, in_filter: true}
@@ -53,6 +56,7 @@
   kind: master
   module: equipment_maintenance
   title_field: title
+  agent: {money: false, decides: false, sends: false}
   fields:
     - {name: title, type: data, required: true, in_list: true}
     - {name: asset, type: link, to: Asset, in_list: true, in_filter: true}
@@ -101,6 +105,7 @@
   module: equipment_maintenance
   title_field: reason
   description: While locked, nothing can be sent to this equipment. Finishing the work does not end it. A return to service does, by someone authorized, on purpose.
+  agent: {money: false, decides: true, sends: false}
   fields:
     - {name: device, type: link, to: Device, required: true, in_list: true, in_filter: true}
     - {name: reason, type: data, required: true, in_list: true}
@@ -131,6 +136,7 @@
   kind: master
   module: equipment_maintenance
   title_field: certificate
+  agent: {money: false, decides: [result], sends: false}
   fields:
     - {name: asset, type: link, to: Asset, in_list: true, in_filter: true}
     - {name: device, type: link, to: Device, in_list: true, in_filter: true}

@@ -1,5 +1,5 @@
 package: assets_ops
-version: 0.2.0
+version: 0.2.1
 label: Equipment Maintenance
 description: Lockout, meter and condition triggers, failure codes, calibration and return to service
 depends: [assets, ops]

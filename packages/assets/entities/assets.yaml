@@ -4,6 +4,7 @@
   module: assets
   title_field: location_name
   description: Where assets are, as a tree (site → building → room). Groups hold other locations, not assets.
+  agent: {money: false, decides: false, sends: false}
   fields:
     - {name: location_name, type: data, required: true, unique: true, in_list: true}
     - {name: parent_location, type: link, to: Location, link_filters: {is_group: true}, in_list: true, in_filter: true}
@@ -29,6 +30,7 @@
   module: assets
   title_field: category_name
   description: Depreciation defaults and accounts shared by similar assets.
+  agent: {money: false, decides: true, sends: false}
   fields:
     - {name: category_name, type: data, required: true, unique: true, in_list: true}
     - {name: depreciation_method, type: select, options: [Straight Line, Written Down Value, Double Declining Balance, Sum of Years Digits, Units of Production, Table, Manual], required: true, default: Straight Line, in_list: true, in_filter: true}
@@ -145,6 +147,7 @@
   numbering: {template: "AST-{YYYY}-{seq:5}", date_field: purchase_date}
   search_fields: [asset_name, custodian, serial_number]
   owner_fields: [custodian]
+  agent: {money: {amount: gross_purchase_amount, on: [submit, cancel]}, decides: true, sends: false}
   fields:
     - {name: asset_name, type: data, required: true, in_list: true, description: Defaults to the item name}
     - {name: item, type: link, to: Item, required: true, in_filter: true, description: A fixed asset item (not a stock item)}
@@ -239,6 +242,7 @@
       params:
         - {name: split_qty, label: Units to Split Off, type: int, required: true}
       contract:
+        agent: {money: false, destructive: false, decides: true}
         effect: transactional_action
         returns: {type: object, properties: {asset: {type: string, format: uuid, "x-ferrum-link": Asset}, number: {type: string}, message: {type: string}}}
         completion: "A new submitted asset holds the units split off, with their share of the cost, salvage, value changes and depreciation booked and planned in every book; the two add up to exactly what the asset was"
@@ -253,6 +257,7 @@
         - {name: warranty_expiry_date, label: Warranty Ends, type: date}
         - {name: end_of_life_date, label: End of Life, type: date}
       contract:
+        agent: {money: false, destructive: false, decides: false}
         effect: transactional_action
         returns: {type: object, properties: {message: {type: string}}}
         completion: "The asset's serial number, maker, model, warranty end and end of life hold the values given: a field left out is unchanged, an empty one is cleared; nothing it booked changes"

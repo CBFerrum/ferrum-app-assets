@@ -18,6 +18,7 @@
   numbering: {template: "AMV-{FY}-{seq:5}", date_field: transaction_date}
   owner_fields: [assets.to_custodian, assets.from_custodian]
   description: "Transfer moves assets to another location; Issue hands them to a custodian; Receipt takes them back from their custodian into a location."
+  agent: {money: false, decides: false, sends: false}
   fields:
     - {name: company, type: link, to: Company, required: true, default_expr: "user.default_company", in_filter: true}
     - {name: purpose, type: select, options: [Transfer, Issue, Receipt], required: true, default: Transfer, in_list: true, in_filter: true}
@@ -34,6 +35,7 @@
   company_scoped: true
   numbering: {template: "AVF-{FY}-{seq:5}", date_field: verified_on}
   description: "A physical check: someone saw the asset, or looked and could not find it. Submitting it records the check on the asset; cancelling takes it back."
+  agent: {money: false, decides: false, sends: false}
   fields:
     - {name: company, type: link, to: Company, required: true, default_expr: "user.default_company", in_filter: true}
     - {name: asset, type: link, to: Asset, required: true, in_list: true, in_filter: true}
@@ -53,6 +55,7 @@
   company_scoped: true
   numbering: {template: "AVA-{FY}-{seq:5}", date_field: adjustment_date}
   description: Revalues an asset (impairment or revaluation); the remaining depreciation is spread over the rest of its life.
+  agent: {money: {amount: difference_amount, currency: company, on: [submit, cancel]}, decides: true, sends: false}
   fields:
     - {name: company, type: link, to: Company, required: true, default_expr: "user.default_company", in_filter: true}
     - {name: asset, type: link, to: Asset, required: true, in_list: true, in_filter: true}
@@ -93,6 +96,7 @@
   company_scoped: true
   numbering: {template: "ARP-{FY}-{seq:5}", date_field: failure_date}
   description: "A pending repair puts the asset out of order. Submit it completed (or cancelled); a capitalized cost moves from where it was booked into the asset's value."
+  agent: {money: {amount: total_repair_cost, currency: company, on: [submit, cancel]}, decides: [capitalize_repair_cost, expense_account, increase_in_asset_life], sends: false}
   fields:
     - {name: company, type: link, to: Company, required: true, default_expr: "user.default_company", in_filter: true}
     - {name: asset, type: link, to: Asset, required: true, in_list: true, in_filter: true}
@@ -150,6 +154,7 @@
   title_field: asset_name
   owner_fields: [maintenance_manager, tasks.assign_to]
   description: An asset's maintenance plan. Due tasks create a maintenance log and notify their assignee.
+  agent: {money: false, decides: false, sends: false}
   fields:
     - {name: asset, type: link, to: Asset, required: true, unique: true, in_list: true}
     - {name: asset_name, type: data, fetch_from: asset.asset_name, read_only: true, in_list: true}
@@ -167,6 +172,7 @@
   numbering: {template: "AML-{FY}-{seq:5}", date_field: due_date}
   owner_fields: [assigned_to]
   description: One occurrence of a maintenance task. While in progress the asset is in maintenance; submit it completed (or cancelled).
+  agent: {money: false, decides: false, sends: false}
   fields:
     - {name: asset_maintenance, type: link, to: AssetMaintenance, required: true, in_filter: true}
     - {name: asset, type: link, to: Asset, read_only: true, in_list: true, in_filter: true}
@@ -190,6 +196,7 @@
   company_scoped: true
   numbering: {template: "ADS-{FY}-{seq:5}", date_field: disposal_date}
   description: "Scrap: submitting writes the asset off. Sell: create the sales invoice; submitting the invoice submits this disposal and books the gain or loss. Depreciation due up to the disposal date is booked first. Transfer: submitting moves the asset to another company of the workspace at its net book value; cancelling brings it back."
+  agent: {money: {amount: net_book_value, currency: company, on: [submit, cancel]}, decides: true, sends: false}
   fields:
     - {name: company, type: link, to: Company, required: true, default_expr: "user.default_company", in_filter: true}
     - {name: asset, type: link, to: Asset, required: true, in_list: true, in_filter: true}
@@ -224,6 +231,7 @@
       permission: write
       condition: "doc.disposal_type == 'Sell'"
       contract:
+        agent: {money: {amount: doc.sale_amount, currency: doc.company}, destructive: false, decides: true}
         effect: transactional_action
         returns: {type: object, properties: {entity: {type: string}, id: {type: string, format: uuid, "x-ferrum-link": SalesInvoice}, number: {type: string}}}
         completion: "A draft sales invoice sells the disposal's asset to its customer at its price, credited to the asset's fixed asset account, and the disposal names it; asked again while it is a draft, the same invoice is returned. Submitting it completes the sale"

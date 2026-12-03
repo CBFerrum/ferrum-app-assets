@@ -2,7 +2,7 @@
 # conditions and return to service need both apps' records. Offered where both are installed.
 id: assets-ops
 name: Equipment Maintenance
-version: 0.2.0
+version: 0.2.1
 publisher: cbferrum
 summary: Lockout, meter and condition triggers, failure codes, calibration and return to service
 categories: [manufacturing]

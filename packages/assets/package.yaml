@@ -26,6 +26,7 @@ overlays:
           permission: write
           confirm: "Create the standard fixed asset accounts (CWIP, accumulated depreciation, depreciation, disposal gain/loss) for this company?"
           contract:
+            agent: {money: false, destructive: false, decides: true}
             effect: transactional_action
             returns: {type: object, properties: {linked: {type: integer}, message: {type: string}}}
             completion: "The company has its capital work in progress, accumulated depreciation, depreciation and disposal gain or loss accounts, made where missing and set as its defaults; accounts already set are kept"
