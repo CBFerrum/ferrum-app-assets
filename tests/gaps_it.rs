@@ -348,6 +348,7 @@ async fn scenario() {
     let auditor = auditor(&t).await;
     a_report_refuses_grouping_by_a_field_the_caller_cannot_read(&t, &s, &auditor).await;
     a_report_leaves_out_columns_the_caller_cannot_read(&t, &s, &auditor).await;
+    a_report_lists_only_the_assets_the_caller_may_read(&t, &s).await;
     the_ledger_is_reached_through_erps_operations(&t, &s, &tr).await;
     a_posting_erp_refuses_stops_the_submit_with_erps_words(&t, &s, &tr).await;
     a_person_cannot_post_for_assets_directly(&t, &s, &tr).await;
@@ -1525,6 +1526,52 @@ async fn a_report_leaves_out_columns_the_caller_cannot_read(t: &T, s: &Setup, au
     assert!(theirs["rows"].as_array().unwrap().iter().all(|r| r.get("location").is_none() && r.get("custodian").is_none()), "no value of a column left out");
     let mine = register(t, &t.admin, s, &[]).await.expect("the register");
     assert!(names(&mine).contains(&"location".to_string()) && names(&mine).contains(&"custodian".to_string()), "{mine}");
+}
+
+/// A person sees in the reports only the assets their rights let them read: an Asset User, the assets in their custody.
+async fn a_report_lists_only_the_assets_the_caller_may_read(t: &T, s: &Setup) {
+    let custody = t.user("custody@acme.test", "Asset User").await;
+    let mine = uid(&t
+        .insert(
+            "Asset",
+            asset(
+                s,
+                json!({"asset_name": "Projector", "purchase_date": "2024-04-01", "gross_purchase_amount": "600", "depreciation_start_date": "2025-03-31"}),
+            ),
+        )
+        .await);
+    t.submit("Asset", mine).await;
+    let other = uid(&t
+        .insert(
+            "Asset",
+            asset(s, json!({"asset_name": "Screen", "purchase_date": "2024-04-01", "gross_purchase_amount": "600", "depreciation_start_date": "2025-03-31"})),
+        )
+        .await);
+    t.submit("Asset", other).await;
+    let issue = uid(&t
+        .insert(
+            "AssetMovement",
+            json!({"company": s.company.to_string(), "purpose": "Issue", "transaction_date": "2024-05-01", "assets": [{"asset": mine.to_string(), "to_custodian": "custody@acme.test"}]}),
+        )
+        .await);
+    t.submit("AssetMovement", issue).await;
+    let ids = |r: &Value| r["rows"].as_array().unwrap().iter().filter_map(|x| x["asset_id"].as_str().map(str::to_string)).collect::<Vec<_>>();
+    let theirs = register(t, &custody, s, &[]).await.expect("the register, for the custodian");
+    assert_eq!(ids(&theirs), vec![mine.to_string()], "only the asset in their custody: {theirs}");
+    let all = register(t, &t.admin, s, &[]).await.expect("the register, for the manager");
+    assert!(ids(&all).len() > 1, "the manager's run of the same parameters lists more");
+    let schedule = |ctx: &Ctx| {
+        let p: HashMap<String, String> =
+            [("company", s.company.to_string()), ("asset", other.to_string()), ("from_date", "2019-01-01".into()), ("to_date", "2030-12-31".into())]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect();
+        let ctx = ctx.clone();
+        async move { ferrum_domain::reports::run(&t.k, &ctx, "asset_depreciation_schedule", &p).await }
+    };
+    let not_theirs = schedule(&custody).await.expect("the schedule report");
+    assert!(not_theirs["rows"].as_array().unwrap().is_empty(), "no row of an asset that is not theirs: {not_theirs}");
+    assert!(!schedule(&t.admin).await.expect("the schedule report")["rows"].as_array().unwrap().is_empty(), "the manager sees its rows");
 }
 
 // assets-interapp: every posting and reversal goes through ERP's ledger operations (`accounting.company.post_entry`,

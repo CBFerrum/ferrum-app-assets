@@ -158,9 +158,24 @@ async fn scenario() {
         matches!(post(&k, &tech, &format!("/lockouts/{lockout}/return"), json!({"note": "done"})).await, Err(Error::Forbidden(_))),
         "a technician does not return it"
     );
+    // Not who locked it out, even holding both roles.
+    let both = person("both@mill.test", &["Maintenance Technician", "Return to Service Authority"]).await;
+    let lathe = device("LATHE", "Machine", json!([])).await;
+    let second = post(&k, &both, "/lockouts", json!({"device": lathe, "reason": "Blade change"})).await.expect("locked by them");
+    let second: Uuid = second["id"].as_str().unwrap().parse().unwrap();
+    let own = post(&k, &both, &format!("/lockouts/{second}/return"), json!({"note": "Checked it myself"})).await;
+    assert!(matches!(own, Err(Error::Forbidden(ref m)) if m.contains("someone other than")), "{own:?}");
     assert!(post(&k, &authority, &format!("/lockouts/{lockout}/return"), json!({"note": " "})).await.is_err(), "say what you checked");
     post(&k, &authority, &format!("/lockouts/{lockout}/return"), json!({"note": "Guards on, test run clean"})).await.expect("returned");
     assert!(sends().await.is_ok(), "now it can run");
+    // Locking out and recording a repair take a maintenance role: a person who may return equipment to service may not.
+    let reader = &authority;
+    assert!(matches!(post(&k, reader, "/lockouts", json!({"device": press, "reason": "Not theirs"})).await, Err(Error::Forbidden(_))), "no lockout by them");
+    assert!(
+        matches!(post(&k, reader, &format!("/requests/{request}/repaired"), json!({"work_done": "Not theirs"})).await, Err(Error::Forbidden(_))),
+        "no repair recorded by them"
+    );
+    assert!(sends().await.is_ok(), "nothing changed");
 
     // ───── meters and conditions ─────
     let meter = uid(&k
