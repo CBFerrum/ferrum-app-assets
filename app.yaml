@@ -1,6 +1,6 @@
 id: assets
 name: Assets
-version: 0.9.0
+version: 0.10.0
 publisher: cbferrum
 summary: "Fixed assets: categories, depreciation schedules and posting, movements, maintenance, revaluation and disposal"
 description: README.md
@@ -11,7 +11,7 @@ support: https://github.com/CBFerrum/ferrum-app-assets/issues
 runtime: native
 platform: ">=0.4.0, <0.5"
 # Records of ERP (items, customers, accounts, stock): installing it installs ERP.
-requires: {erp: ">=0.1"}
+requires: {erp: ">=0.44.0"}
 packages: [assets]
 uninstall: ask
 # Its own interface at /assets/ (Ferrum docs/plan/apps-ui.md §13): an overview of what the company owns

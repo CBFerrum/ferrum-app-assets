@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.10.0
+
+0.10.0: postings through ERP's ledger operations (accounting 0.4.4), ERP's code no longer compiled in; every operation
+classified for agents. Needs ERP 0.44.0 or later. Package `assets` 0.6.1, `assets_ops` 0.2.1 and the Equipment
+Maintenance connector 0.2.1; no schema change, no data to move.
+
+- **Postings through ERP's ledger operations.** Capitalization, value adjustments, capitalized repairs, disposals and
+  transfers between companies post and reverse through `accounting.company.post_entry` and `reverse_entries`, each
+  entry once under Assets's own key; ERP merges and rounds the lines as before, so no figure changes. A reversal is
+  asked once per company the document posted in. ERP's refusals (a closed period, an account it does not take) reach
+  the person in ERP's words.
+- **Every operation classified for agents.** Each entity and action says what an agent's change of it moves and
+  decides: postings, disposals, transfers, accounts and safety lockouts are a person's decision.
+
 ## 0.9.0
 
 Needs the same platform as 0.8.0. Package `assets` 0.6.0 (new fields, two new child tables `AssetPurchase` and
