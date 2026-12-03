@@ -66,6 +66,32 @@
     - {name: evidence, type: json, read_only: true, no_copy: true, description: "What triggered it"}
     - {name: rule, type: link, to: ConditionRule, read_only: true}
     - {name: meter, type: link, to: AssetMeter, read_only: true}
+    - {name: repair, type: link, to: AssetRepair, read_only: true, no_copy: true, in_list: true}
+  actions:
+    - name: mark_repaired
+      label: Mark Repaired
+      permission: write
+      condition: "doc.status == 'Open' || doc.status == 'In Progress'"
+      params:
+        - {name: work_done, label: What Was Done, type: text, required: true}
+        - {name: failure_code, label: Failure Code, type: link, to: FailureCode}
+        - {name: root_cause, label: Root Cause, type: text}
+      contract:
+        agent: {money: false, destructive: false, decides: false}
+        effect: transactional_action
+        returns: {type: object, properties: {repaired: {type: boolean}}}
+        completion: "The request is Repaired with what was done; this restarts nothing: a lockout on the equipment stays until it is returned to service"
+    - name: open_repair
+      label: Open a Repair
+      permission: write
+      condition: "doc.asset != null && doc.repair == null && (doc.status == 'Open' || doc.status == 'In Progress')"
+      effects:
+        - {type: create_document, entity: AssetRepair, values: {asset: "doc.asset", failure_date: "today", description: "doc.title"}}
+        - {type: set_fields, values: {repair: "results[0].id", status: "'In Progress'"}}
+      contract:
+        effect: transactional_action
+        returns: {type: object, properties: {status: {type: string}, made: {type: array}}}
+        completion: "A pending repair exists for the request's asset, the request points at it and is In Progress; the asset is out of order until the repair is completed"
   list: {columns: [title, device, source, priority, status], sort: title asc}
 
 - name: EquipmentLockout
@@ -85,6 +111,18 @@
     - {name: returned_by, type: data, read_only: true, no_copy: true}
     - {name: returned_at, type: datetime, read_only: true, no_copy: true}
     - {name: return_note, type: text, read_only: true, no_copy: true}
+  actions:
+    - name: return_to_service
+      label: Return to Service
+      permission: read
+      condition: "doc.status == 'Locked'"
+      params:
+        - {name: note, label: What You Checked, type: text, required: true}
+      contract:
+        agent: {money: false, destructive: false, decides: true}
+        effect: transactional_action
+        returns: {type: object, properties: {returned: {type: boolean}}}
+        completion: "The lockout is Returned by someone other than who locked it out, after the work was recorded as done; the equipment is active again unless another lockout holds it"
   list: {columns: [device, reason, permit, status], sort: reason asc}
 
 - name: CalibrationRecord

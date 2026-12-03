@@ -15,7 +15,7 @@ import { minus, units } from "./money";
 import { usePlan } from "./plan";
 import type { Asset } from "./types";
 
-export type DialogKind = "transfer" | "handout" | "takeback" | "revalue" | "sell" | "scrap" | "service" | "fault" | "verify" | "details";
+export type DialogKind = "transfer" | "handout" | "takeback" | "revalue" | "sell" | "scrap" | "company" | "usage" | "service" | "fault" | "verify" | "details";
 
 interface Props {
   asset: Asset;
@@ -183,10 +183,30 @@ export function RevalueDialog({ asset, onClose, onDone }: Props) {
 
 // ── sell or scrap ──
 
+/** For a grouped asset: how many of its units leave, all by default; fewer are split off on submit. */
+function HowMany({ id, asset, value, onChange, error }: { id: string; asset: Asset; value: string; onChange: (v: string) => void; error?: string }) {
+  const all = asset.asset_quantity ?? 1;
+  if (all <= 1) return null;
+  const n = Number(value);
+  const some = Number.isInteger(n) && n >= 1 && n < all;
+  return (
+    <Field label={tr("How many")} htmlFor={`${id}-units`} required error={error} hint={some ? tr("The {count} are split off as an asset of their own", { count: n }) : tr("All {count} leave; fewer are split off as an asset of their own", { count: all })}>
+      <input id={`${id}-units`} className="input num" type="number" inputMode="numeric" required min={1} max={all} step={1} value={value} onChange={(e) => onChange(e.target.value)} aria-invalid={!!error || undefined} />
+    </Field>
+  );
+}
+
+/** The units a disposal names: none when all of them leave. */
+const fewer = (asset: Asset, value: string) => {
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 1 && n < (asset.asset_quantity ?? 1) ? n : undefined;
+};
+
 export function DisposeDialog({ asset, mode, onClose, onDone }: Props & { mode: "sell" | "scrap" }) {
   const act = useAct();
   const today = todayIso();
   const [on, setOn] = useState(today);
+  const [count, setCount] = useState(String(asset.asset_quantity ?? 1));
   const [customer, setCustomer] = useState<string | null>(null);
   const [price, setPrice] = useState("");
   const [note, setNote] = useState("");
@@ -197,12 +217,12 @@ export function DisposeDialog({ asset, mode, onClose, onDone }: Props & { mode: 
     e.preventDefault();
     const ok = await act.run(async () => {
       if (mode === "scrap") {
-        const r = await create<{ net_book_value?: string }>("AssetDisposal", { asset: asset.id, disposal_type: "Scrap", disposal_date: on, remarks: note.trim() || undefined }, newKey());
+        const r = await create<{ net_book_value?: string }>("AssetDisposal", { asset: asset.id, disposal_type: "Scrap", disposal_date: on, units: fewer(asset, count), remarks: note.trim() || undefined }, newKey());
         toast(tr("Scrapped: {value} written off", { value: money(r.net_book_value) }));
         return;
       }
       // A sale is finished by its sales invoice: the disposal is kept as a draft and the invoice made from it.
-      const made = saved ? { id: saved } : await draft("AssetDisposal", { asset: asset.id, disposal_type: "Sell", disposal_date: on, customer, sale_amount: price.trim(), remarks: note.trim() || undefined }, newKey());
+      const made = saved ? { id: saved } : await draft("AssetDisposal", { asset: asset.id, disposal_type: "Sell", disposal_date: on, units: fewer(asset, count), customer, sale_amount: price.trim(), remarks: note.trim() || undefined }, newKey());
       setSaved(made.id);
       const invoice = await action<{ entity?: string; id?: string }>("AssetDisposal", made.id, "make_sales_invoice");
       toast(tr("The sale is a draft sales invoice: submit it to complete the sale"));
@@ -210,7 +230,7 @@ export function DisposeDialog({ asset, mode, onClose, onDone }: Props & { mode: 
     });
     if (ok) onDone();
   };
-  const general = act.general(["disposal_date", "customer", "sale_amount", "asset"]);
+  const general = act.general(["disposal_date", "customer", "sale_amount", "asset", "units"]);
   return (
     <Dialog open onClose={onClose} title={mode === "sell" ? tr("Sell {asset}", { asset: label(asset) }) : tr("Scrap {asset}", { asset: label(asset) })}>
       <form className="stack" onSubmit={submit}>
@@ -235,6 +255,7 @@ export function DisposeDialog({ asset, mode, onClose, onDone }: Props & { mode: 
             </Field>
           </>
         )}
+        <HowMany id={id} asset={asset} value={count} onChange={setCount} error={act.field("units")} />
         <Field label={mode === "sell" ? tr("Date of sale") : tr("Date")} htmlFor={`${id}-on`} required error={act.field("disposal_date")}>
           <DayInput id={`${id}-on`} value={on} onChange={setOn} min={asset.available_for_use_date ?? undefined} />
         </Field>
@@ -242,6 +263,86 @@ export function DisposeDialog({ asset, mode, onClose, onDone }: Props & { mode: 
           <textarea id={`${id}-note`} className="textarea" rows={2} value={note} onChange={(e) => setNote(e.target.value)} />
         </Field>
         <Buttons busy={act.busy} onClose={onClose} go={mode === "sell" ? tr("Make the sales invoice") : tr("Scrap it")} danger={mode === "scrap"} disabled={mode === "sell" && (!customer || units(price) === null)} />
+      </form>
+    </Dialog>
+  );
+}
+
+// ── to another company of the workspace ──
+
+export function CompanyDialog({ asset, onClose, onDone }: Props) {
+  const act = useAct();
+  const [on, setOn] = useState(todayIso());
+  const [count, setCount] = useState(String(asset.asset_quantity ?? 1));
+  const [to, setTo] = useState<string | null>(null);
+  const [place, setPlace] = useState<string | null>(null);
+  const [mine, setMine] = useState<string | null>(null);
+  const [theirs, setTheirs] = useState<string | null>(null);
+  const id = useId();
+  const money = moneyIn(asset._titles?.currency);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    const body = { asset: asset.id, disposal_type: "Transfer", disposal_date: on, units: fewer(asset, count), to_company: to, to_location: place, transfer_account: mine, to_transfer_account: theirs };
+    if (await act.run(() => create<{ net_book_value?: string }>("AssetDisposal", body, newKey()).then((r) => toast(tr("Transferred at {value}", { value: money(r.net_book_value) }))))) onDone();
+  };
+  const fields = ["to_company", "to_location", "transfer_account", "to_transfer_account", "disposal_date", "units", "asset"];
+  const general = act.general(fields);
+  return (
+    <Dialog open onClose={onClose} title={tr("Transfer {asset}", { asset: label(asset) })}>
+      <form className="stack" onSubmit={submit}>
+        {general && <Alert tone="error">{isolate(general)}</Alert>}
+        <p className="muted">{tr("Depreciation up to the date is booked, then the asset leaves at its book value and continues in the receiving company. It can be undone by cancelling the disposal.")}</p>
+        <Field label={tr("Receiving company")} htmlFor={`${id}-to`} required error={act.field("to_company")}>
+          <LinkInput to="Company" id={`${id}-to`} value={to} required onChange={setTo} invalid={!!act.field("to_company")} />
+        </Field>
+        <Field label={tr("Receiving location")} htmlFor={`${id}-place`} required error={act.field("to_location")}>
+          <LinkInput to="Location" id={`${id}-place`} value={place} required linkFilters={{ is_group: false }} onChange={setPlace} invalid={!!act.field("to_location")} />
+        </Field>
+        <Field label={tr("This company's transfer account")} htmlFor={`${id}-mine`} required error={act.field("transfer_account")}>
+          <LinkInput to="Account" id={`${id}-mine`} value={mine} required linkFilters={{ is_group: false, ...(asset.company ? { company: asset.company } : {}) }} onChange={setMine} invalid={!!act.field("transfer_account")} />
+        </Field>
+        <Field label={tr("The receiving company's transfer account")} htmlFor={`${id}-theirs`} required error={act.field("to_transfer_account")}>
+          <LinkInput to="Account" id={`${id}-theirs`} value={theirs} required linkFilters={{ is_group: false, ...(to ? { company: to } : {}) }} onChange={setTheirs} invalid={!!act.field("to_transfer_account")} />
+        </Field>
+        <HowMany id={id} asset={asset} value={count} onChange={setCount} error={act.field("units")} />
+        <Field label={tr("Date")} htmlFor={`${id}-on`} required error={act.field("disposal_date")}>
+          <DayInput id={`${id}-on`} value={on} onChange={setOn} min={asset.available_for_use_date ?? undefined} />
+        </Field>
+        <Buttons busy={act.busy} onClose={onClose} go={tr("Transfer it")} disabled={!to || !place || !mine || !theirs} />
+      </form>
+    </Dialog>
+  );
+}
+
+// ── units used, for depreciation by use ──
+
+export function UsageDialog({ asset, onClose, onDone }: Props) {
+  const act = useAct();
+  const [on, setOn] = useState(todayIso());
+  const [used, setUsed] = useState("");
+  const id = useId();
+  const money = moneyIn(asset._titles?.currency);
+  const typed = used.trim() !== "" && /^\d+(\.\d{1,9})?$/.test(used.trim());
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    const ok = await act.run(async () => {
+      const r = await action<{ depreciation_amount?: string; units_left?: string }>("Asset", asset.id, "record_usage", { period_end: on, units: used.trim() }, asset.version);
+      toast(tr("{amount} of depreciation planned; {units} left", { amount: money(r.depreciation_amount), units: r.units_left ?? "0" }));
+    });
+    if (ok) onDone();
+  };
+  const general = act.general(["period_end", "units"]);
+  return (
+    <Dialog open onClose={onClose} title={tr("Record usage of {asset}", { asset: label(asset) })}>
+      <form className="stack" onSubmit={submit}>
+        {general && <Alert tone="error">{isolate(general)}</Alert>}
+        <Field label={tr("Period ending")} htmlFor={`${id}-on`} required error={act.field("period_end")}>
+          <DayInput id={`${id}-on`} value={on} onChange={setOn} min={asset.available_for_use_date ?? undefined} />
+        </Field>
+        <Field label={tr("Units used")} htmlFor={`${id}-units`} required error={act.field("units") ?? (used.trim() && !typed ? tr("Write a number, such as 1200.50") : undefined)} hint={asset.usage_unit ? isolate(asset.usage_unit) : undefined}>
+          <input id={`${id}-units`} className="input num" inputMode="decimal" required autoComplete="off" value={used} onChange={(e) => setUsed(e.target.value)} aria-invalid={!!act.field("units") || undefined} />
+        </Field>
+        <Buttons busy={act.busy} onClose={onClose} go={tr("Record usage")} disabled={!typed} />
       </form>
     </Dialog>
   );

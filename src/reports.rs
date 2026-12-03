@@ -5,7 +5,7 @@
 
 use async_trait::async_trait;
 use chrono::{Duration, NaiveDate};
-use ferrum_domain::reports::{Params, ReportCompany, ReportSource, col, param_def, period, read_tx, resolve_company, today};
+use ferrum_domain::reports::{Params, ReportCompany, ReportSource, col, param_def, period, read_tx, readable_choice, readable_columns, resolve_company, today};
 use ferrum_domain::util::money;
 use ferrum_kernel::{Action, Ctx, Error, Kernel, Result, Tx, row_scope};
 use rust_decimal::Decimal;
@@ -63,7 +63,7 @@ fn param(name: &str) -> Value {
         "group_by" => json!({"name": name, "label": "Group By", "type": "select", "options": ["Asset", "Asset Category", "Location"], "default": "Asset"}),
         "days" => json!({"name": name, "label": "Due Within (Days)", "type": "select", "options": ["0", "7", "30", "90", "365"], "default": "30"}),
         "assign_to" => json!({"name": name, "label": "Assigned To (email)", "type": "data"}),
-        "disposal_type" => json!({"name": name, "label": "Disposal Type", "type": "select", "options": ["Sell", "Scrap"]}),
+        "disposal_type" => json!({"name": name, "label": "Disposal Type", "type": "select", "options": ["Sell", "Scrap", "Transfer"]}),
         other => param_def(other),
     }
 }
@@ -78,6 +78,18 @@ impl ReportSource for AssetReports {
 
     async fn run(&self, k: &Kernel, ctx: &Ctx, name: &str, raw: &HashMap<String, String>) -> Result<Value> {
         let p = Params { raw };
+        let def = DEFS.iter().find(|d| d.name == name).ok_or_else(|| Error::NotFound(format!("report {name}")))?;
+        // What the caller chose to filter or group by is a field they must be able to read.
+        for (param, field) in chosen(def.entity) {
+            if p.str(param).is_some_and(|v| !v.is_empty()) {
+                readable_choice(ctx, def.entity, field)?;
+            }
+        }
+        match p.str("group_by").filter(|_| def.name == "fixed_asset_register") {
+            Some("Asset Category") => readable_choice(ctx, "Asset", "asset_category")?,
+            Some("Location") => readable_choice(ctx, "Asset", "location")?,
+            _ => {}
+        }
         let mut tx = read_tx(k, ctx).await?;
         let co = resolve_company(&mut tx, ctx, &p).await?;
         let mut out = match name {
@@ -89,12 +101,40 @@ impl ReportSource for AssetReports {
             _ => return Err(Error::NotFound(format!("report {name}"))),
         };
         tx.rollback().await?;
+        // A column of a field the caller cannot read is left out, and its values with it.
+        if let Some(columns) = out["columns"].as_array().cloned() {
+            let kept = readable_columns(ctx, def.entity, columns.clone());
+            let gone: Vec<String> = columns.iter().filter(|c| !kept.contains(c)).filter_map(|c| c["name"].as_str().map(str::to_string)).collect();
+            out["columns"] = Value::Array(kept);
+            let strip = |v: &mut Value| {
+                if let Value::Object(m) = v {
+                    for g in &gone {
+                        m.remove(g);
+                    }
+                }
+            };
+            out["rows"].as_array_mut().into_iter().flatten().for_each(&strip);
+            if let Some(totals) = out.get_mut("totals") {
+                strip(totals);
+            }
+        }
         if let Value::Object(m) = &mut out {
             let meta = m.entry("meta").or_insert_with(|| json!({}));
             meta["company"] = json!(co.name);
             meta["currency"] = json!(co.currency);
         }
         Ok(out)
+    }
+}
+
+/// The parameters of `entity`'s reports a caller chooses, with the field each reads.
+fn chosen(entity: &str) -> &'static [(&'static str, &'static str)] {
+    match entity {
+        "Asset" => &[("asset", "id"), ("asset_category", "asset_category"), ("location", "location"), ("finance_book", "finance_books")],
+        "AssetMovement" => &[("asset", "assets"), ("location", "assets")],
+        "AssetMaintenance" => &[("assign_to", "tasks")],
+        "AssetDisposal" => &[("disposal_type", "disposal_type")],
+        _ => &[],
     }
 }
 
@@ -140,7 +180,8 @@ async fn register(k: &Kernel, ctx: &Ctx, tx: &mut Tx, co: &ReportCompany, p: &Pa
     );
     qb.push(moved).push(" <= ").push_bind(as_of).push(" order by m.transaction_date desc, m.created_at desc limit 1), (select i.source_location ");
     qb.push(moved).push(" > ").push_bind(as_of).push(" order by m.transaction_date, m.created_at limit 1), a.location) as location_id, ");
-    qb.push("a.gross_purchase_amount + coalesce((select sum(r.repair_cost + coalesce(r.parts_cost, 0)) from e_asset_repair r where r.tenant_id = a.tenant_id and r.asset = a.id \
+    // What a split carried: the common share, and the asked book's own.
+    qb.push("a.gross_purchase_amount + coalesce(a.carried_cost, 0) + coalesce(fb.carried_cost, 0) + coalesce((select sum(r.repair_cost + coalesce(r.parts_cost, 0) + coalesce(r.labour_cost, 0)) from e_asset_repair r where r.tenant_id = a.tenant_id and r.asset = a.id \
              and r.docstatus = 1 and r.capitalize_repair_cost and r.completion_date <= ")
         .push_bind(as_of)
         .push("), 0) + coalesce((select sum(v.difference_amount) from e_asset_value_adjustment v where v.tenant_id = a.tenant_id and v.asset = a.id and v.docstatus = 1 \

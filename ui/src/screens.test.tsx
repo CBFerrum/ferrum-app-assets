@@ -8,7 +8,7 @@ import { renderToString } from "react-dom/server";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { todayIso } from "@ferrum/client";
 import { describe, expect, it } from "vitest";
-import { DetailsDialog, DisposeDialog, FaultDialog, MoveDialog, RevalueDialog, ServiceDialog, VerifyDialog } from "./Actions";
+import { CompanyDialog, DetailsDialog, DisposeDialog, FaultDialog, MoveDialog, RevalueDialog, ServiceDialog, UsageDialog, VerifyDialog } from "./Actions";
 import { AssetRoute } from "./Asset";
 import { Home } from "./Home";
 import { Verify } from "./Verify";
@@ -235,6 +235,17 @@ describe("an asset's page", () => {
     expect(html).toContain("Planned");
     expect(html).toContain("/open/JournalEntry/je-1");
     expect(html).toContain("₹1,000.00");
+    expect(html).not.toContain(">Units<");
+    const used = asset.schedule.map((r) => (r.id === "s3" ? { ...r, units: "120.5" } : r));
+    const byUse = draw(route, page.map(([k, v]) => (k[0] === "peek" ? [k, { ...asset, depreciation_method: "Units of Production", schedule: used }] : [k, v])), at());
+    expect(byUse).toContain(">Units<");
+    expect(byUse).toContain("120.5");
+  });
+
+  it("offers recording usage only to an asset that depreciates by use", () => {
+    expect(draw(route, page, at())).not.toContain("Record usage");
+    const byUse = draw(route, page.map(([k, v]) => (k[0] === "peek" ? [k, { ...asset, depreciation_method: "Units of Production" }] : [k, v])), at());
+    expect(byUse).toContain("Record usage…");
   });
 
   it("tells its history", () => {
@@ -276,6 +287,8 @@ describe("an asset's page", () => {
     expect(html).not.toContain(">Revalue<");
     expect(html).not.toContain(">Move<");
     expect(html).toContain("Maintain");
+    const byUse = custodian.map(([k, v]) => (k[0] === "peek" ? [k, { ...asset, depreciation_method: "Units of Production" }] : [k, v])) as Seed;
+    expect(draw(route, byUse, at())).not.toContain("Record usage");
   });
 });
 
@@ -344,6 +357,33 @@ describe("what is asked of a person before the server is", () => {
     const scrap = dialog(<DisposeDialog {...props} mode="scrap" />);
     expect(scrap).toContain("₹600.00 is written off");
     expect(scrap).toContain("Scrap it");
+  });
+
+  it("asks for the period and the units, in the asset's unit", () => {
+    const html = dialog(<UsageDialog {...props} asset={{ ...asset, depreciation_method: "Units of Production", usage_unit: "km" }} />);
+    expect(html).toContain("Record usage of Laptop");
+    expect(html).toContain("Period ending");
+    expect(html).toContain("Units used");
+    expect(html).toContain("km");
+  });
+
+  it("asks how many of a grouped asset leave, and says they are split off", () => {
+    const one = dialog(<DisposeDialog {...props} mode="scrap" />);
+    expect(one).not.toContain("How many");
+    const ten = dialog(<DisposeDialog {...props} asset={{ ...asset, asset_quantity: 10 }} mode="scrap" />);
+    expect(ten).toContain("How many");
+    expect(ten).toContain('value="10"');
+    expect(ten).toContain("fewer are split off as an asset of their own");
+  });
+
+  it("asks where an asset goes when it is transferred", () => {
+    const html = dialog(<CompanyDialog {...props} />);
+    expect(html).toContain("Transfer Laptop");
+    expect(html).toContain("Receiving company");
+    expect(html).toContain("Receiving location");
+    expect(html).toContain("This company&#x27;s transfer account");
+    expect(html).toContain("The receiving company&#x27;s transfer account");
+    expect(html).toContain("Transfer it");
   });
 
   it("asks what is wrong, and which task was done", () => {

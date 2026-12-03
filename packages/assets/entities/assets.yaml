@@ -63,6 +63,7 @@
   kind: master
   module: assets
   title_field: table_name
+  agent: {money: false, decides: false, sends: false}
   description: "The percent of what is depreciable for each year of life. The years run 1, 2, 3 … and the percents total 100. A table carries its own convention: a half-year table has one more row than the life."
   fields:
     - {name: table_name, type: data, required: true, unique: true, in_list: true}
@@ -101,6 +102,7 @@
     - {name: rate_of_depreciation, type: percent, min: "0", max: "100", label: Rate of Depreciation (% a Year)}
     - {name: start_convention, type: select, options: [Pro-rata by Days, Full First Period, Mid-Month, Half Year], label: Depreciation Start Convention, description: "Empty: the asset's"}
     - {name: salvage_value, type: currency, min: "0"}
+    - {name: carried_cost, type: currency, read_only: true, no_copy: true, description: "Its share of this book's own value adjustments, carried at a split"}
     - {name: opening_accumulated_depreciation, type: currency, min: "0", description: "For an existing asset: what this book had depreciated before it was registered (its entry is yours to make, as for the asset's own)"}
     - {name: opening_number_of_booked_depreciations, type: int, min: 0}
     - {name: depreciation_start_date, type: date, description: "Default: the end of this book's first period"}
@@ -121,6 +123,17 @@
     - {name: journal_entry, type: link, to: JournalEntry, read_only: true, no_copy: true, in_list: true}
     - {name: disposal, type: link, to: AssetDisposal, read_only: true, no_copy: true}
     - {name: posting_error, type: text, read_only: true, no_copy: true}
+
+- name: AssetPurchase
+  label: Additional Purchase
+  kind: child
+  fields:
+    - {name: purchase_invoice, type: link, to: PurchaseInvoice, required: true, read_only: true, in_list: true}
+    - {name: purchase_invoice_item, type: data, required: true, read_only: true, hidden: true}
+    - {name: amount, type: currency, required: true, read_only: true, in_list: true}
+    - {name: added_on, type: date, read_only: true, in_list: true, description: "The invoice's posting date"}
+    - {name: in_service, type: check, read_only: true, description: "Added while the asset was in service: depreciated over the periods that were left"}
+    - {name: units_then, type: int, read_only: true, hidden: true, description: "The asset's quantity when the line was added (a split changes it)"}
 
 - name: Asset
   label: Asset
@@ -149,10 +162,11 @@
     - {name: end_of_life_date, type: date, label: End of Life}
     - {name: purchase_date, type: date, required: true, in_filter: true}
     - {name: available_for_use_date, type: date, required: true, description: Depreciation starts here (default the purchase date)}
-    - {name: gross_purchase_amount, type: currency, currency: currency, required: true, min: "0"}
+    - {name: gross_purchase_amount, type: currency, currency: currency, required: true, min: "0", description: "What its invoices booked: the first line and every additional purchase"}
     - {name: is_existing_asset, type: check, in_filter: true, description: "Its cost is already in the books (opening balance or a journal entry). Other assets come from a purchase invoice"}
     - {name: purchase_invoice, type: link, to: PurchaseInvoice, read_only: true, in_filter: true}
     - {name: purchase_invoice_item, type: data, read_only: true, hidden: true}
+    - {name: additional_purchases, type: table, of: AssetPurchase, read_only: true, no_copy: true, label: Additional Purchases, description: "Invoice lines whose cost was added to this asset after its first"}
     - {name: opening_accumulated_depreciation, type: currency, currency: currency, min: "0", visible_if: "doc.is_existing_asset", description: Depreciation booked before this asset was registered}
     - {name: opening_number_of_booked_depreciations, type: int, min: 0, default: 0, visible_if: "doc.is_existing_asset", description: Depreciation periods already behind it}
     - {name: calculate_depreciation, type: check, default: true, description: Off for assets that do not depreciate (land)}
@@ -176,7 +190,8 @@
     - {name: depreciation_expense_account, type: link, to: Account, read_only: true, no_copy: true}
     - {name: additional_asset_cost, type: currency, currency: currency, read_only: true, no_copy: true, label: Capitalized Repairs}
     - {name: value_adjustments, type: currency, currency: currency, read_only: true, no_copy: true}
-    - {name: total_asset_cost, type: currency, currency: currency, read_only: true, no_copy: true, description: Purchase amount + capitalized repairs + value adjustments}
+    - {name: carried_cost, type: currency, currency: currency, read_only: true, no_copy: true, label: Carried at a Split, description: "Its share of the capitalized repairs and value adjustments made before it was split off; negative on the asset the share left"}
+    - {name: total_asset_cost, type: currency, currency: currency, read_only: true, no_copy: true, description: Purchase amount + capitalized repairs + value adjustments + what a split carried}
     - {name: accumulated_depreciation, type: currency, currency: currency, read_only: true, no_copy: true}
     - {name: value_after_depreciation, type: currency, currency: currency, read_only: true, no_copy: true, in_list: true, label: Net Book Value}
     - {name: next_depreciation_date, type: date, read_only: true, no_copy: true}
@@ -184,18 +199,19 @@
     - {name: last_verified_date, type: date, read_only: true, no_copy: true, in_filter: true, label: Last Verified}
     - {name: next_verification_date, type: date, read_only: true, no_copy: true, in_filter: true, label: Next Verification}
     - {name: verification_result, type: select, options: [Found, Not Found], read_only: true, no_copy: true, in_filter: true, label: Last Check Found, description: What the latest standing verification found}
-    - {name: status, type: select, options: [Draft, Submitted, Partially Depreciated, Fully Depreciated, In Maintenance, Out of Order, Sold, Scrapped, Cancelled], default: Draft, read_only: true, no_copy: true, in_list: true, in_filter: true}
+    - {name: status, type: select, options: [Draft, Submitted, Partially Depreciated, Fully Depreciated, In Maintenance, Out of Order, Sold, Scrapped, Transferred, Cancelled], default: Draft, read_only: true, no_copy: true, in_list: true, in_filter: true}
     - {name: disposal, type: link, to: AssetDisposal, read_only: true, no_copy: true}
     - {name: disposal_date, type: date, read_only: true, no_copy: true}
     - {name: split_from, type: link, to: Asset, read_only: true, no_copy: true, in_filter: true, description: The grouped asset this one was split off}
+    - {name: transferred_from, type: link, to: Asset, read_only: true, no_copy: true, in_filter: true, description: "The asset in the sending company this one continues"}
     - {name: description, type: text}
   form:
     - {label: Asset, fields: [asset_name, item, asset_category, company, currency, location, custodian, expected_return_date, cost_center, asset_quantity, status]}
     - {label: Identity, fields: [serial_number, manufacturer, model_number, warranty_expiry_date, end_of_life_date]}
-    - {label: Purchase, fields: [purchase_date, available_for_use_date, gross_purchase_amount, is_existing_asset, purchase_invoice, opening_accumulated_depreciation, opening_number_of_booked_depreciations]}
+    - {label: Purchase, fields: [purchase_date, available_for_use_date, gross_purchase_amount, is_existing_asset, purchase_invoice, additional_purchases, opening_accumulated_depreciation, opening_number_of_booked_depreciations]}
     - {label: Depreciation, fields: [calculate_depreciation, depreciation_method, total_number_of_depreciations, frequency_of_depreciation, rate_of_depreciation, depreciation_table, total_estimated_units, usage_unit, start_convention, depreciation_start_date, salvage_value, schedule]}
     - {label: Finance Books, collapsible: true, fields: [finance_books, book_schedule]}
-    - {label: Values, fields: [total_asset_cost, additional_asset_cost, value_adjustments, accumulated_depreciation, value_after_depreciation, next_depreciation_date, disposal, disposal_date, split_from]}
+    - {label: Values, fields: [total_asset_cost, additional_asset_cost, value_adjustments, carried_cost, accumulated_depreciation, value_after_depreciation, next_depreciation_date, disposal, disposal_date, split_from, transferred_from]}
     - {label: Verification, fields: [last_verified_date, next_verification_date, verification_result]}
     - {label: Accounts, collapsible: true, fields: [fixed_asset_account, accumulated_depreciation_account, depreciation_expense_account]}
     - {label: More, collapsible: true, fields: [description]}
@@ -212,6 +228,7 @@
         - {name: period_end, label: Period Ending, type: date, required: true, description: "The last day of the period the units were used in"}
         - {name: units, label: Units Used, type: data, required: true, description: "A decimal number, 0 or more; 0 takes the period's usage back"}
       contract:
+        agent: {money: false, destructive: false, decides: false}
         effect: transactional_action
         returns: {type: object, properties: {schedule_date: {type: string, format: date}, units: {type: string}, depreciation_amount: {type: string}, units_left: {type: string}}}
         completion: "The asset's plan holds one unbooked row for the period with these units and the depreciation they earn, in each book that depreciates by use; the upkeep books it once its date is due"
@@ -221,6 +238,10 @@
       permission: write
       params:
         - {name: split_qty, label: Units to Split Off, type: int, required: true}
+      contract:
+        effect: transactional_action
+        returns: {type: object, properties: {asset: {type: string, format: uuid, "x-ferrum-link": Asset}, number: {type: string}, message: {type: string}}}
+        completion: "A new submitted asset holds the units split off, with their share of the cost, salvage, value changes and depreciation booked and planned in every book; the two add up to exactly what the asset was"
     - name: update_details
       label: Edit Details
       docstatus: [1]
@@ -231,4 +252,8 @@
         - {name: model_number, label: Model, type: data}
         - {name: warranty_expiry_date, label: Warranty Ends, type: date}
         - {name: end_of_life_date, label: End of Life, type: date}
+      contract:
+        effect: transactional_action
+        returns: {type: object, properties: {message: {type: string}}}
+        completion: "The asset's serial number, maker, model, warranty end and end of life hold the values given: a field left out is unchanged, an empty one is cleared; nothing it booked changes"
   list: {columns: [number, asset_name, asset_category, location, value_after_depreciation, status], sort: created_at desc}

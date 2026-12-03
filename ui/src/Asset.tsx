@@ -10,7 +10,7 @@ import { api, docPath, errorMessage, fetchBlob, todayIso, uploadFile, t as tr, i
 import { Alert, Button, Icon, Progress, ReaderSkeleton, StatePanel, TabPanel, Tabs, toast, useLiveEntity, useShellTitle } from "@ferrum/kit";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@ferrum/kit/primitives";
 import { can, CollabPanel, type EntityMeta, useEntityMeta, useRecord } from "@ferrum/records";
-import { DetailsDialog, type DialogKind, DisposeDialog, FaultDialog, MoveDialog, RevalueDialog, ServiceDialog, VerifyDialog } from "./Actions";
+import { CompanyDialog, DetailsDialog, type DialogKind, DisposeDialog, FaultDialog, MoveDialog, RevalueDialog, ServiceDialog, UsageDialog, VerifyDialog } from "./Actions";
 import { Depreciation } from "./Depreciation";
 import { Maintenance } from "./Maintenance";
 import { Story } from "./Story";
@@ -41,7 +41,8 @@ const STATUS_BADGE: Record<string, string> = {
 
 function useRights() {
   const ask = (entity: string) => can(useEntityMeta(entity).data?.permissions, "create");
-  return { move: ask("AssetMovement"), revalue: ask("AssetValueAdjustment"), dispose: ask("AssetDisposal"), fault: ask("AssetRepair"), log: ask("AssetMaintenanceLog"), plan: ask("AssetMaintenance"), verify: ask("AssetVerification") };
+  const usage = can(useEntityMeta("Asset").data?.permissions, "write");
+  return { usage, move: ask("AssetMovement"), revalue: ask("AssetValueAdjustment"), dispose: ask("AssetDisposal"), fault: ask("AssetRepair"), log: ask("AssetMaintenanceLog"), plan: ask("AssetMaintenance"), verify: ask("AssetVerification") };
 }
 
 /** The photo: the first picture attached to the asset, fetched with the person's own session. */
@@ -321,8 +322,11 @@ function AssetPage({ meta, id }: { meta: EntityMeta; id: string }) {
               <DropdownMenuItem onSelect={() => open("sell")}>{tr("Sell…")}</DropdownMenuItem>
               <DropdownMenuSeparator />
               <DropdownMenuItem onSelect={() => open("scrap")}>{tr("Scrap…")}</DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onSelect={() => open("company")}>{tr("Transfer to another company…")}</DropdownMenuItem>
             </Menu>
           )}
+          {live && rights.usage && asset.depreciation_method === "Units of Production" && <Button onClick={() => open("usage")}>{tr("Record usage…")}</Button>}
           <Link className="icon-btn" to={`/e/Asset/${id}`} title={tr("Open the full form")} aria-label={tr("Open the full form")}>
             <Icon name="expand" size={15} />
           </Link>
@@ -343,7 +347,11 @@ function AssetPage({ meta, id }: { meta: EntityMeta; id: string }) {
       {asset.docstatus === 2 && <Alert tone="error">{tr("This asset was cancelled. Its depreciation was reversed.")}</Alert>}
       {asset.disposal && (
         <Alert tone="info" action={<Link to={`/e/AssetDisposal/${asset.disposal}`}>{tr("Open the disposal")}</Link>}>
-          {(status === "Sold" ? tr("Sold on {value}.", { value: dayText(asset.disposal_date) }) : tr("Scrapped on {value}.", { value: dayText(asset.disposal_date) }))}
+          {status === "Sold"
+            ? tr("Sold on {value}.", { value: dayText(asset.disposal_date) })
+            : status === "Transferred"
+              ? tr("Transferred to another company on {value}.", { value: dayText(asset.disposal_date) })
+              : tr("Scrapped on {value}.", { value: dayText(asset.disposal_date) })}
         </Alert>
       )}
       {asset.verification_result === "Not Found" && live && (
@@ -367,6 +375,8 @@ function AssetPage({ meta, id }: { meta: EntityMeta; id: string }) {
       {dialog && (dialog.kind === "transfer" || dialog.kind === "handout" || dialog.kind === "takeback") && <MoveDialog {...props} mode={dialog.kind} />}
       {dialog?.kind === "revalue" && <RevalueDialog {...props} />}
       {dialog && (dialog.kind === "sell" || dialog.kind === "scrap") && <DisposeDialog {...props} mode={dialog.kind} />}
+      {dialog?.kind === "company" && <CompanyDialog {...props} />}
+      {dialog?.kind === "usage" && <UsageDialog {...props} />}
       {dialog?.kind === "service" && <ServiceDialog {...props} task={dialog.task} />}
       {dialog?.kind === "fault" && <FaultDialog {...props} />}
       {dialog?.kind === "verify" && <VerifyDialog {...props} />}

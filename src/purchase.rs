@@ -4,6 +4,7 @@
 //! line's amount exactly. Cancelling the invoice removes the drafts and is refused while any of
 //! its assets is submitted.
 
+use crate::asset;
 use crate::installed;
 use crate::schedule::spread;
 use crate::setup;
@@ -20,6 +21,30 @@ use uuid::Uuid;
 const MAX_UNITS: i64 = 1000;
 
 pub struct PurchaseInvoiceHook;
+
+/// Why a line may not add to asset `a`, if it may not: the asset is read with the caller's own
+/// rights, and must be the invoice's company's, a draft or in service.
+async fn adds_to(hc: &mut HookCtx<'_>, doc: &Doc, a: Uuid) -> Result<Option<FieldError>> {
+    let target = match hc.kernel.get_tx(hc.ctx, hc.tx, "Asset", a, false).await {
+        Ok(t) => t,
+        Err(Error::NotFound(_) | Error::Forbidden(_)) => return Ok(Some(FieldError::new("fa_add_to_asset", "not found"))),
+        Err(e) => return Err(e),
+    };
+    if id(&target, "company") != id(doc, "company") {
+        return Ok(Some(FieldError::new("fa_add_to_asset", "is an asset of another company")));
+    }
+    if target.get("docstatus").and_then(Value::as_i64) == Some(0) {
+        // Its first invoice made it, and moves what the others add out of capital work in progress.
+        return Ok(id(&target, "purchase_invoice")
+            .is_none()
+            .then(|| FieldError::new("fa_add_to_asset", "a draft collects invoices only when its first invoice made it")));
+    }
+    match asset::in_service(&target) {
+        Ok(()) => Ok(None),
+        Err(Error::Validation(f)) => Ok(Some(FieldError::new("fa_add_to_asset", f.first().map(|x| x.message.clone()).unwrap_or_default()))),
+        Err(e) => Err(e),
+    }
+}
 
 #[async_trait]
 impl DocHook for PurchaseInvoiceHook {
@@ -38,6 +63,19 @@ impl DocHook for PurchaseInvoiceHook {
                 e.insert(get(hc.kernel, hc.ctx, hc.tx, "Item", item).await?);
             }
             let it = &cache[&item];
+            // A line that adds to an asset: its category, and once the asset is in service its own
+            // fixed asset account (the invoice's posting is then the whole of it).
+            if let Some(a) = id(r, "fa_add_to_asset") {
+                let target = get(hc.kernel, hc.ctx, hc.tx, "Asset", a).await?;
+                set(r, "fa_is_fixed_asset", true);
+                set(r, "fa_asset_category", target.get("asset_category").cloned().unwrap_or(Value::Null));
+                if target.get("docstatus").and_then(Value::as_i64) == Some(1)
+                    && let Some(acc) = id(&target, "fixed_asset_account")
+                {
+                    set(r, "expense_account", acc.to_string());
+                    continue;
+                }
+            }
             if b(it, "fa_is_fixed_asset") {
                 set(r, "fa_is_fixed_asset", true);
                 if id(r, "fa_asset_category").is_none()
@@ -80,6 +118,12 @@ impl DocHook for PurchaseInvoiceHook {
                     errors.push(FieldError::new("item", "only fixed asset items (not stock items) can be bought as assets").in_row("items", i));
                 }
             }
+            if let Some(a) = id(r, "fa_add_to_asset") {
+                if let Some(e) = adds_to(hc, doc, a).await? {
+                    errors.push(e.in_row("items", i));
+                }
+                continue;
+            }
             let qty = d(r, "qty");
             if qty <= Decimal::ZERO || !qty.fract().is_zero() {
                 errors.push(FieldError::new("qty", "assets are bought in whole units").in_row("items", i));
@@ -99,6 +143,10 @@ impl DocHook for PurchaseInvoiceHook {
         let co = company(hc.kernel, hc.ctx, hc.tx, cid).await?;
         let engine = elevated(hc.ctx);
         for r in rows(doc, "items").iter().filter(|r| b(r, "fa_is_fixed_asset")) {
+            if let Some(a) = id(r, "fa_add_to_asset") {
+                asset::add_purchase(hc.kernel, hc.ctx, hc.tx, a, doc, r, co.precision).await?;
+                continue;
+            }
             let category = id(r, "fa_asset_category").ok_or_else(|| Error::field("fa_asset_category", "is required"))?;
             let cat = get(hc.kernel, hc.ctx, hc.tx, "AssetCategory", category).await?;
             let qty = d(r, "qty");
@@ -138,6 +186,34 @@ impl DocHook for PurchaseInvoiceHook {
         if !live.is_empty() {
             return Err(Error::invalid(format!("assets made from this invoice are submitted ({}); cancel them first", live.join(", "))));
         }
+        // A draft it made that carries later invoices' lines goes only once they are taken back.
+        let carrying: Option<(String, String)> = sqlx::query_as(
+            "select coalesce(a.number, a.id::text), coalesce(i.number, i.id::text) from e_asset a join e_asset__additional_purchases p on p.tenant_id = a.tenant_id              and p.parent_id = a.id join e_purchase_invoice i on i.tenant_id = p.tenant_id and i.id = p.purchase_invoice              where a.tenant_id = $1 and a.purchase_invoice = $2 and a.docstatus = 0 and p.purchase_invoice <> $2 limit 1",
+        )
+        .bind(hc.ctx.tenant)
+        .bind(pi)
+        .fetch_optional(&mut **hc.tx)
+        .await?;
+        if let Some((asset, invoice)) = carrying {
+            return Err(Error::invalid(format!("asset {asset} also carries invoice {invoice}; cancel that first")));
+        }
+        // Its lines added to assets: taken back from a draft, or from an asset in service while the
+        // cost they added is still the asset's alone (no split since).
+        let added: Vec<(String, i64, bool, i64, i64)> = sqlx::query_as(
+            "select coalesce(a.number, a.id::text), a.docstatus::int8, coalesce(p.in_service, false), coalesce(p.units_then, 0)::int8, coalesce(a.asset_quantity, 0)::int8              from e_asset__additional_purchases p join e_asset a on a.tenant_id = p.tenant_id and a.id = p.parent_id              where p.tenant_id = $1 and p.purchase_invoice = $2",
+        )
+        .bind(hc.ctx.tenant)
+        .bind(pi)
+        .fetch_all(&mut **hc.tx)
+        .await?;
+        for (asset, docstatus, in_service, units_then, units) in added {
+            if docstatus == 1 && !in_service {
+                return Err(Error::invalid(format!("assets carrying this invoice are submitted ({asset}); cancel them first")));
+            }
+            if docstatus == 1 && units_then != units {
+                return Err(Error::invalid(format!("asset {asset} was split after this line was added")));
+            }
+        }
         Ok(())
     }
 
@@ -146,6 +222,19 @@ impl DocHook for PurchaseInvoiceHook {
             return Ok(());
         }
         let pi = id(doc, "id").ok_or_else(|| Error::internal("invoice without id"))?;
+        let carrying: Vec<Uuid> = sqlx::query_scalar(
+            "select distinct parent_id from e_asset__additional_purchases where tenant_id = $1 and purchase_invoice = $2 order by parent_id",
+        )
+        .bind(hc.ctx.tenant)
+        .bind(pi)
+        .fetch_all(&mut **hc.tx)
+        .await?;
+        if !carrying.is_empty() {
+            let co = company(hc.kernel, hc.ctx, hc.tx, id(doc, "company").unwrap_or_default()).await?;
+            for a in carrying {
+                asset::take_purchase(hc.kernel, hc.ctx, hc.tx, a, pi, co.precision).await?;
+            }
+        }
         let drafts: Vec<Uuid> = sqlx::query_scalar("select id from e_asset where tenant_id = $1 and purchase_invoice = $2 and docstatus = 0")
             .bind(hc.ctx.tenant)
             .bind(pi)

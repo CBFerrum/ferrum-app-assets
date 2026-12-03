@@ -27,6 +27,8 @@ export interface Point {
   entry?: string | null;
   /** Why a period could not be booked. */
   error?: string | null;
+  /** Units used in the period, for depreciation by use. */
+  units?: string | null;
 }
 
 /** A change of value other than depreciation: a revaluation or a capitalized repair. */
@@ -67,6 +69,7 @@ export function valueSeries(asset: Input, events: ValueEvent[], today: string): 
     label: string;
     order: number;
     entry?: string | null;
+    units?: string | null;
   }
   const past: Step[] = [
     ...rows
@@ -79,6 +82,7 @@ export function valueSeries(asset: Input, events: ValueEvent[], today: string): 
         label: r.disposal ? t("Depreciation up to the disposal") : t("Depreciation booked"),
         order: 0,
         entry: r.journal_entry,
+        units: r.units,
       })),
     ...events.map((e, i): Step => ({ key: `e-${i}`, date: day(e.date), change: units(e.amount) ?? 0n, kind: e.kind, label: e.label, order: 1 })),
   ].sort((a, b) => a.date.localeCompare(b.date) || a.order - b.order);
@@ -94,7 +98,7 @@ export function valueSeries(asset: Input, events: ValueEvent[], today: string): 
   const cost = (units(asset.gross_purchase_amount) ?? 0n) - (units(asset.opening_accumulated_depreciation) ?? 0n);
 
   const points: Point[] = [{ key: "start", date: startDate, value: decimal(value), change: "0", kind: "start", booked: true, label: t("Put in use") }];
-  past.forEach((s, i) => points.push({ key: s.key, date: s.date, value: decimal(after[i]), change: decimal(s.change), kind: s.kind, booked: true, label: s.label, entry: s.entry }));
+  past.forEach((s, i) => points.push({ key: s.key, date: s.date, value: decimal(after[i]), change: decimal(s.change), kind: s.kind, booked: true, label: s.label, entry: s.entry, units: s.units }));
 
   // Forward from now through the plan.
   let run = now;
@@ -104,7 +108,7 @@ export function valueSeries(asset: Input, events: ValueEvent[], today: string): 
     const date = day(r.schedule_date);
     const kind: PointKind = r.posting_error ? "failed" : date <= today ? "due" : "planned";
     const label = kind === "failed" ? t("Could not be booked") : kind === "due" ? t("Due to be booked") : t("Planned");
-    points.push({ key: `r-${r.id}`, date, value: decimal(run), change: decimal(-amount), kind, booked: false, label, error: r.posting_error });
+    points.push({ key: `r-${r.id}`, date, value: decimal(run), change: decimal(-amount), kind, booked: false, label, error: r.posting_error, units: r.units });
   }
 
   // A sold or scrapped asset leaves the books at its book value.
@@ -117,7 +121,7 @@ export function valueSeries(asset: Input, events: ValueEvent[], today: string): 
       change: minus("0", last.value),
       kind: "disposal",
       booked: true,
-      label: asset.status === "Sold" ? t("Sold") : t("Written off"),
+      label: asset.status === "Sold" ? t("Sold") : asset.status === "Transferred" ? t("Transferred") : t("Written off"),
     });
   }
   return { points, exact: value === cost };

@@ -10,6 +10,8 @@ export interface ScheduleRow {
   journal_entry?: string | null;
   disposal?: string | null;
   posting_error?: string | null;
+  /** Units used in the period (units of production). */
+  units?: string | null;
 }
 
 export interface Asset {
@@ -45,6 +47,10 @@ export interface Asset {
   value_after_depreciation?: string | null;
   calculate_depreciation?: boolean;
   depreciation_method?: string | null;
+  total_estimated_units?: string | null;
+  usage_unit?: string | null;
+  transferred_from?: string | null;
+  carried_cost?: string | null;
   next_depreciation_date?: string | null;
   last_verified_date?: string | null;
   next_verification_date?: string | null;

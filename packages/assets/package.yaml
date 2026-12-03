@@ -1,5 +1,5 @@
 package: assets
-version: 0.5.0
+version: 0.6.0
 label: Assets
 description: Fixed assets - categories with per-company accounts, depreciation schedules posted to the ledger, movements and custody, value adjustments, repairs, maintenance plans, sale and scrapping, capitalization from purchase invoices.
 depends: [accounting, buying, selling]
@@ -16,7 +16,16 @@ overlays:
       - {op: add_field, field: {name: fa_capital_work_in_progress_account, type: link, to: Account, label: Capital Work in Progress Account, link_filters: {is_group: false}}}
       - {op: add_field, field: {name: fa_disposal_account, type: link, to: Account, label: Gain/Loss on Asset Disposal Account, link_filters: {is_group: false}}}
       - {op: add_field, field: {name: fa_depreciation_cost_center, type: link, to: CostCenter, label: Depreciation Cost Center, link_filters: {is_group: false}, description: Default cost center of new assets}}
-      - {op: add_action, action: {name: setup_asset_accounts, label: Create Asset Accounts, permission: write, confirm: "Create the standard fixed asset accounts (CWIP, accumulated depreciation, depreciation, disposal gain/loss) for this company?"}}
+      - op: add_action
+        action:
+          name: setup_asset_accounts
+          label: Create Asset Accounts
+          permission: write
+          confirm: "Create the standard fixed asset accounts (CWIP, accumulated depreciation, depreciation, disposal gain/loss) for this company?"
+          contract:
+            effect: transactional_action
+            returns: {type: object, properties: {linked: {type: integer}, message: {type: string}}}
+            completion: "The company has its capital work in progress, accumulated depreciation, depreciation and disposal gain or loss accounts, made where missing and set as its defaults; accounts already set are kept"
   - entity: Item
     ops:
       - {op: add_field, field: {name: fa_is_fixed_asset, type: check, label: Is Fixed Asset, in_filter: true, description: Bought and tracked as an asset; never a stock item}}
@@ -25,7 +34,8 @@ overlays:
     ops:
       - {op: add_field, field: {name: fa_is_fixed_asset, type: check, label: Is Fixed Asset, description: "Set from the item; the line is booked to the category's fixed asset (or CWIP) account and drafts assets on submit"}}
       - {op: add_field, field: {name: fa_asset_category, type: link, to: AssetCategory, label: Asset Category, visible_if: "doc.fa_is_fixed_asset", required_if: "doc.fa_is_fixed_asset"}}
-      - {op: add_field, field: {name: fa_asset_location, type: link, to: Location, label: Asset Location, link_filters: {is_group: false}, visible_if: "doc.fa_is_fixed_asset", required_if: "doc.fa_is_fixed_asset"}}
+      - {op: add_field, field: {name: fa_asset_location, type: link, to: Location, label: Asset Location, link_filters: {is_group: false}, visible_if: "doc.fa_is_fixed_asset", required_if: "doc.fa_is_fixed_asset && doc.fa_add_to_asset == null"}}
+      - {op: add_field, field: {name: fa_add_to_asset, type: link, to: Asset, label: Add to Asset, visible_if: "doc.fa_is_fixed_asset", description: "An asset of this company that exists already: the line adds to its cost instead of making a new asset"}}
   - entity: SalesInvoiceItem
     ops:
       - {op: add_field, field: {name: fa_asset_disposal, type: link, to: AssetDisposal, label: Asset Disposal, read_only: true, description: "Sells the disposal's asset: the line is credited to its fixed asset account and the gain or loss is booked on submit"}}
@@ -103,6 +113,7 @@ roles:
 personal_data:
   - {entity: Asset, match: custodian, erase: [custodian]}
   - {entity: AssetMaintenanceLog, match: assigned_to, erase: [assigned_to]}
+  - {entity: AssetRepair, match: labour.technician, retain: "Maintenance and cost records"}
   - {entity: AssetVerification, match: verified_by, erase: [verified_by]}
 handover:
   - {entity: Asset, field: custodian, where: {status: [Draft, Submitted, Partially Depreciated, Fully Depreciated, In Maintenance, Out of Order]}}

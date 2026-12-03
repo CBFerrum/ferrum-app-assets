@@ -126,7 +126,89 @@ impl T {
     async fn upkeep(&self) {
         ferrum_app_assets::maintenance(&self.k, self.tenant).await.expect("asset upkeep");
     }
+    /// Each booked row of assets that share rows (one split off another keeps the rows booked before) was booked
+    /// by one entry, never two: the entries naming the assets are exactly the entries their rows hold.
+    async fn posted_once_together(&self, assets: &[Uuid]) {
+        // The rows' entries are read from the tables: `book_entries` is hidden from the record's answer.
+        let mut tx = self.k.db.tenant_tx(self.tenant).await.unwrap();
+        let held: i64 = sqlx::query_scalar(
+            "select count(distinct je) from ( \
+               select journal_entry as je from e_asset__schedule where tenant_id = $1 and parent_id = any($2) and booked \
+               union all select (e->>'journal_entry')::uuid from e_asset__schedule r, jsonb_array_elements(coalesce(r.book_entries, '[]'::jsonb)) e \
+                 where r.tenant_id = $1 and r.parent_id = any($2) and r.booked \
+               union all select journal_entry from e_asset__book_schedule where tenant_id = $1 and parent_id = any($2) and booked) x",
+        )
+        .bind(self.tenant)
+        .bind(assets)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        drop(tx);
+        let mut count = 0;
+        for a in assets {
+            count += self.entries(*a).await;
+        }
+        assert_eq!(count, held, "one entry per booked row, never two");
+    }
+    /// Debit minus credit that the entries of `sources` left on `account`.
+    async fn gl_for(&self, account: Uuid, sources: &[Uuid]) -> Decimal {
+        let mut tx = self.k.db.tenant_tx(self.tenant).await.unwrap();
+        sqlx::query_scalar(
+            "select coalesce(sum(l.debit - l.credit), 0) from journal_line l join journal_entry e on e.tenant_id = l.tenant_id and e.id = l.entry_id \
+             where l.tenant_id = $1 and l.account_id = $2 and e.source_id = any($3)",
+        )
+        .bind(self.tenant)
+        .bind(account)
+        .bind(sources)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+    }
+    /// Entries a document posted, reversals not counted.
+    async fn postings(&self, source: Uuid) -> i64 {
+        let mut tx = self.k.db.tenant_tx(self.tenant).await.unwrap();
+        sqlx::query_scalar("select count(*) from journal_entry where tenant_id = $1 and source_id = $2 and reversal_of is null")
+            .bind(self.tenant)
+            .bind(source)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap()
+    }
+    /// The trial balance of `company` (in `book` when given) from 2019 to today balances.
+    async fn balanced(&self, company: Uuid, book: Option<Uuid>) {
+        let mut p: HashMap<String, String> =
+            [("company", company.to_string()), ("from_date", "2019-01-01".into()), ("to_date", chrono::Utc::now().date_naive().to_string())]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect();
+        if let Some(b) = book {
+            p.insert("finance_book".into(), b.to_string());
+        }
+        let tb = ferrum_domain::reports::run(&self.k, &self.admin, "trial_balance", &p).await.expect("trial balance");
+        assert_eq!(tb["meta"]["balanced"], json!(true), "{book:?}: {}", tb["totals"]);
+    }
+    async fn account(&self, company: Uuid, name: &str) -> Uuid {
+        uid(&self.find_one("Account", json!({"account_name": name, "company": company.to_string()})).await)
+    }
 }
+
+/// The figures that must add up across a split, in one book: cost, accumulated depreciation, net book value, salvage.
+fn figures(x: &Doc, book: Option<Uuid>) -> [Decimal; 4] {
+    match book {
+        None => [dec(&x["total_asset_cost"]), dec(&x["accumulated_depreciation"]), dec(&x["value_after_depreciation"]), dec(&x["salvage_value"])],
+        Some(b) => {
+            let r = rows(x, "finance_books").into_iter().find(|r| r["finance_book"] == json!(b.to_string())).expect("the book's row");
+            let (acc, value) = (dec(&r["accumulated_depreciation"]), dec(&r["value_after_depreciation"]));
+            let salvage = if r["salvage_value"].is_null() { dec(&x["salvage_value"]) } else { dec(&r["salvage_value"]) };
+            [acc + value, acc, value, salvage]
+        }
+    }
+}
+
+/// A role of the test's own that reads every asset without its location or custodian.
+const AUDIT: &str = "package: assets_audit\nversion: 0.1.0\ndepends: [assets]\nroles:\n  - name: Asset Auditor\n    permissions:\n      \
+- {entity: Asset, read: true, hide: [location, custodian]}\n      - {entity: AssetCategory, read: true}\n      - {entity: Location, read: true}\n      \
+- {entity: FinanceBook, read: true}\n      - {entity: Company, read: true}\n";
 
 struct Setup {
     company: Uuid,
@@ -152,6 +234,7 @@ async fn scenario() {
     packages.extend(ferrum_ops::packages().expect("ops"));
     packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
     packages.extend(ferrum_app_assets::packages().expect("app packages"));
+    packages.push(ferrum_meta::catalog::load_package_files(&[("package.yaml".to_string(), AUDIT.to_string())].into()).expect("the test's role"));
     let catalog = Catalog::from_packages(packages).expect("catalog");
     let mut hooks = HookRegistry::default();
     ferrum_domain::register(&mut hooks);
@@ -225,6 +308,35 @@ async fn scenario() {
     a_table_must_total_100_and_run_without_gaps(&t).await;
     an_asset_user_cannot_make_a_table(&t).await;
     a_table_needs_yearly_periods(&t, &s).await;
+    let (chairs, part, shared) = a_split_after_a_repair_and_a_revaluation_adds_up(&t, &s).await;
+    a_shared_repair_cannot_be_cancelled(&t, &s, chairs, part, &shared).await;
+    let stools = three_of_ten_are_scrapped_in_one_step(&t, &s).await;
+    units_are_bounded_and_guarded(&t, stools).await;
+    two_of_seven_are_sold_through_one_invoice(&t, &s, stools).await;
+    a_split_through_the_gate_repeats_safely(&t, stools).await;
+    a_partial_disposal_submitted_twice_posts_once(&t, &s, stools).await;
+    let tr = trade(&t, &s).await;
+    let lathe = an_asset_moves_between_companies_at_book_value(&t, &s, &tr).await;
+    a_finance_book_crosses_with_its_own_value(&t, &s, &tr).await;
+    the_register_follows(&t, &s, &tr, lathe).await;
+    a_transfer_is_undone_whole(&t, &s, &tr, lathe).await;
+    transfers_that_must_be_refused(&t, &s, &tr).await;
+    submitting_twice_posts_once(&t, &s, &tr).await;
+    three_units_cross_and_seven_stay(&t, &s, &tr).await;
+    let by = buying(&t, &s).await;
+    let boiler = a_draft_asset_collects_three_invoices(&t, &s, &by).await;
+    let (later, plan_before) = an_invoice_adds_cost_to_an_asset_in_service(&t, &s, &by, boiler).await;
+    cancelling_the_later_invoice_takes_it_back(&t, &s, boiler, later, &plan_before).await;
+    what_is_refused_when_adding(&t, &s, &tr, &by).await;
+    two_invoices_at_once(&t, &s, &by, boiler).await;
+    let fix = labour_is_costed_exactly(&t, &s, &tr).await;
+    a_capitalized_repair_carries_its_labour(&t, &s, fix).await;
+    labour_alone_posts_nothing(&t, &s, &tr).await;
+    downtime_is_kept(&t, &s, &tr).await;
+    erasure_finds_a_technician(&t).await;
+    let auditor = auditor(&t).await;
+    a_report_refuses_grouping_by_a_field_the_caller_cannot_read(&t, &s, &auditor).await;
+    a_report_leaves_out_columns_the_caller_cannot_read(&t, &s, &auditor).await;
 }
 
 /// An asset already in the books, from `json` over the setup's defaults.
@@ -600,4 +712,803 @@ async fn a_table_needs_yearly_periods(t: &T, s: &Setup) {
         )
         .await;
     assert!(matches!(monthly, Err(ref e) if validation(e, "frequency_of_depreciation") && validation(e, "yearly periods")), "{monthly:?}");
+}
+
+/// Whether `first`'s transaction holds `other` up before `other` is done (without a lock it is just
+/// done): one or the other comes, however loaded the machine.
+async fn holds_up<R>(k: &Kernel, first: &mut ferrum_kernel::Tx, other: &tokio::task::JoinHandle<R>) -> bool {
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut **first).await.unwrap();
+    for _ in 0..2400 {
+        let waits: bool = sqlx::query_scalar("select exists (select 1 from pg_stat_activity where $1 = any(pg_blocking_pids(pid)))")
+            .bind(pid)
+            .fetch_one(&k.db.pool)
+            .await
+            .unwrap();
+        if waits || other.is_finished() {
+            return waits;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    false
+}
+
+fn linked(doc: &Doc, k: &str) -> Uuid {
+    doc[k].as_str().unwrap_or_else(|| panic!("{k} is empty")).parse().unwrap()
+}
+
+/// Ten chairs of 10,000 (salvage 500, straight over five years; a tax book over four), then a
+/// capitalized repair of 1,000 (after the first year's 1,900 and the tax book's 2,375), an
+/// impairment of 500 in every book and a revaluation of 300 in the tax book alone, then 3 split
+/// off. The part carries 3/10 of the common 500 (150.00) and of the tax book's 300 (90.00).
+async fn a_split_after_a_repair_and_a_revaluation_adds_up(t: &T, s: &Setup) -> (Uuid, Uuid, Vec<(&'static str, Uuid)>) {
+    let expenses = t.account(s.company, "Administrative Expenses").await;
+    let chairs = t
+        .insert(
+            "Asset",
+            asset(
+                s,
+                json!({"asset_name": "Chairs", "asset_quantity": 10, "purchase_date": "2024-04-01", "gross_purchase_amount": "10000", "salvage_value": "500",
+                       "total_number_of_depreciations": 5, "start_convention": "Full First Period", "depreciation_start_date": "2025-03-31",
+                       "finance_books": [{"finance_book": s.tax.to_string(), "total_number_of_depreciations": 4, "depreciation_start_date": "2025-03-31"}]}),
+            ),
+        )
+        .await;
+    let chairs = uid(&chairs);
+    t.submit("Asset", chairs).await;
+    let repair = t
+        .insert(
+            "AssetRepair",
+            json!({"asset": chairs.to_string(), "failure_date": "2025-04-10", "description": "Frames rewelded", "repair_cost": "1000", "capitalize_repair_cost": true,
+                   "expense_account": expenses.to_string(), "repair_status": "Completed", "completion_date": "2025-04-15"}),
+        )
+        .await;
+    let repair = uid(&repair);
+    t.submit("AssetRepair", repair).await;
+    // 10,000 + 1,000 - 1,900 booked = 9,100; written down by 500 to 8,600 in every book.
+    let impairment = t
+        .insert(
+            "AssetValueAdjustment",
+            json!({"asset": chairs.to_string(), "adjustment_date": "2025-06-30", "new_asset_value": "8600", "difference_account": expenses.to_string()}),
+        )
+        .await;
+    let impairment = uid(&impairment);
+    t.submit("AssetValueAdjustment", impairment).await;
+    // In the tax book 10,500 - 2,375 = 8,125, revalued up by 300.
+    let revaluation = t
+        .insert(
+            "AssetValueAdjustment",
+            json!({"asset": chairs.to_string(), "finance_book": s.tax.to_string(), "adjustment_date": "2025-07-31", "new_asset_value": "8425",
+                   "difference_account": expenses.to_string()}),
+        )
+        .await;
+    let revaluation = uid(&revaluation);
+    t.submit("AssetValueAdjustment", revaluation).await;
+    let whole = t.get("Asset", chairs).await;
+    let before = [figures(&whole, None), figures(&whole, Some(s.tax))];
+    assert_eq!(
+        before,
+        [[n("10500"), n("1900"), n("8600"), n("500")], [n("10800"), n("2375"), n("8425"), n("500")]],
+        "cost, depreciated, net book value, salvage"
+    );
+
+    let done = t.k.run_action(&t.admin, "Asset", chairs, "split_asset", json!({"split_qty": 3})).await.expect("a split after value changes");
+    let part = linked(done.as_object().unwrap(), "asset");
+    let (kept, three) = (t.get("Asset", chairs).await, t.get("Asset", part).await);
+    let tax_row = |x: &Doc| rows(x, "finance_books").into_iter().find(|r| r["finance_book"] == json!(s.tax.to_string())).unwrap();
+    assert_eq!((dec(&three["carried_cost"]), dec(&tax_row(&three)["carried_cost"])), (n("150"), n("90")), "3/10 of 500 and of 300");
+    assert_eq!((dec(&kept["carried_cost"]), dec(&tax_row(&kept)["carried_cost"])), (n("-150"), n("-90")));
+    assert_eq!(
+        [figures(&three, None), figures(&three, Some(s.tax))],
+        [[n("3150"), n("570"), n("2580"), n("150")], [n("3240"), n("712.5"), n("2527.5"), n("150")]],
+        "the part's share in each book"
+    );
+    for (i, bk) in [None, Some(s.tax)].into_iter().enumerate() {
+        let (a, b) = (figures(&kept, bk), figures(&three, bk));
+        for f in 0..4 {
+            assert_eq!(a[f] + b[f], before[i][f], "book {bk:?}, figure {f}: nothing made or lost");
+        }
+    }
+    // Each plan still ends at its salvage, now and after the upkeep books 2026.
+    for round in 0..2 {
+        for x in [chairs, part] {
+            let x = t.get("Asset", x).await;
+            for bk in [None, Some(s.tax)] {
+                let f = figures(&x, bk);
+                assert_eq!(unbooked(&x, bk), f[2] - f[3], "round {round}, {} units, book {bk:?}", x["asset_quantity"]);
+            }
+        }
+        t.upkeep().await;
+    }
+    t.posted_once_together(&[chairs, part]).await;
+    (chairs, part, vec![("AssetRepair", repair), ("AssetValueAdjustment", impairment), ("AssetValueAdjustment", revaluation)])
+}
+
+/// What the part carries cannot be taken back from under it; a repair made after the split can.
+async fn a_shared_repair_cannot_be_cancelled(t: &T, s: &Setup, chairs: Uuid, part: Uuid, shared: &[(&'static str, Uuid)]) {
+    let number = t.get("Asset", part).await["number"].as_str().unwrap().to_string();
+    for (entity, d) in shared {
+        let undone = t.k.cancel(&t.admin, entity, *d, None).await;
+        assert!(matches!(undone, Err(Error::Invalid(ref m)) if m.contains(&number) && m.contains("split off")), "{entity}: {undone:?}");
+    }
+    let cost = dec(&t.get("Asset", chairs).await["total_asset_cost"]);
+    let expenses = t.account(s.company, "Administrative Expenses").await;
+    let later = t
+        .insert(
+            "AssetRepair",
+            json!({"asset": chairs.to_string(), "failure_date": "2026-03-20", "description": "Castors", "repair_cost": "200", "capitalize_repair_cost": true,
+                   "expense_account": expenses.to_string(), "repair_status": "Completed", "completion_date": "2026-03-31"}),
+        )
+        .await;
+    let later = uid(&later);
+    t.submit("AssetRepair", later).await;
+    assert_eq!(dec(&t.get("Asset", chairs).await["total_asset_cost"]), cost + n("200"));
+    t.cancel("AssetRepair", later).await;
+    assert_eq!(dec(&t.get("Asset", chairs).await["total_asset_cost"]), cost, "made after the split, it cancels as before");
+}
+
+/// Ten stools of 5,000 (1,000 a year from 31 Mar 2025); 3 scrapped on 31 Mar 2026 in one document:
+/// they leave with 1,500 of cost and 600 of depreciation, a loss of 900.
+async fn three_of_ten_are_scrapped_in_one_step(t: &T, s: &Setup) -> Uuid {
+    let stools = t
+        .insert(
+            "Asset",
+            asset(
+                s,
+                json!({"asset_name": "Stools", "asset_quantity": 10, "purchase_date": "2024-04-01", "gross_purchase_amount": "5000",
+                       "total_number_of_depreciations": 5, "start_convention": "Full First Period", "depreciation_start_date": "2025-03-31"}),
+            ),
+        )
+        .await;
+    let stools = uid(&stools);
+    t.submit("Asset", stools).await;
+    let draft = t.insert("AssetDisposal", json!({"asset": stools.to_string(), "disposal_type": "Scrap", "disposal_date": "2026-03-31", "units": 3})).await;
+    assert_eq!((dec(&draft["gross_amount"]), dec(&draft["net_book_value"])), (n("1500"), n("1500")), "the draft previews three tenths");
+    let scrap = uid(&draft);
+    t.submit("AssetDisposal", scrap).await;
+    let done = t.get("AssetDisposal", scrap).await;
+    let part = linked(&done, "asset");
+    assert_ne!(part, stools, "the disposal now names the part");
+    let p = t.get("Asset", part).await;
+    assert_eq!((p["asset_quantity"].clone(), p["status"].clone(), p["split_from"].clone()), (json!(3), json!("Scrapped"), json!(stools.to_string())));
+    let g = t.get("Asset", stools).await;
+    assert_eq!((g["asset_quantity"].clone(), g["status"].clone(), dec(&g["total_asset_cost"])), (json!(7), json!("Submitted"), n("3500")));
+    assert_eq!(
+        (dec(&done["gross_amount"]), dec(&done["accumulated_depreciation"]), dec(&done["net_book_value"]), dec(&done["gain_or_loss"])),
+        (n("1500"), n("600"), n("900"), n("-900"))
+    );
+    let furniture = t.account(s.company, "Furniture and Fixtures").await;
+    assert_eq!(t.gl_for(furniture, &[scrap]).await, n("-1500"), "the fixed asset account gives up the part's cost");
+    assert_eq!(t.gl_for(linked(&done, "disposal_account"), &[scrap]).await, n("900"), "the loss is the part's net book value");
+    assert_eq!(t.postings(scrap).await, 1);
+    t.balanced(s.company, None).await;
+    t.posted_once_together(&[stools, part]).await;
+    t.cancel("AssetDisposal", scrap).await;
+    let p = t.get("Asset", part).await;
+    assert_eq!((p["asset_quantity"].clone(), p["disposal"].clone(), p["status"].clone()), (json!(3), Value::Null, json!("Partially Depreciated")));
+    assert_eq!(dec(&p["value_after_depreciation"]), n("900"), "back in service as an asset of its own");
+    assert_eq!(t.gl_for(furniture, &[scrap]).await, Decimal::ZERO, "reversed");
+    assert_eq!(t.get("Asset", stools).await["asset_quantity"], json!(7), "nothing merges back");
+    stools
+}
+
+async fn units_are_bounded_and_guarded(t: &T, stools: Uuid) {
+    for bad in [0, 8] {
+        let made = t
+            .k
+            .insert(&t.admin, "AssetDisposal", obj(json!({"asset": stools.to_string(), "disposal_type": "Scrap", "disposal_date": "2026-03-31", "units": bad})))
+            .await;
+        assert!(matches!(made, Err(ref e) if validation(e, "units")), "{bad} of 7: {made:?}");
+    }
+    let user = t.user("disposals@acme.test", "Asset User").await;
+    let split = t.k.run_action(&user, "Asset", stools, "split_asset", json!({"split_qty": 1})).await;
+    assert!(matches!(split, Err(Error::Forbidden(_))), "{split:?}");
+    let draft =
+        uid(&t.insert("AssetDisposal", json!({"asset": stools.to_string(), "disposal_type": "Scrap", "disposal_date": "2026-03-31", "units": 1})).await);
+    let submitted = t.k.submit(&user, "AssetDisposal", draft, None).await;
+    assert!(matches!(submitted, Err(Error::Forbidden(_) | Error::NotFound(_))), "{submitted:?}");
+    t.k.delete(&t.admin, "AssetDisposal", draft, None).await.expect("drop the draft");
+    assert_eq!(t.get("Asset", stools).await["asset_quantity"], json!(7));
+}
+
+/// 2 of the 7 sold for 500: 1,000 of cost less 400 depreciated, a loss of 100 on the part alone.
+async fn two_of_seven_are_sold_through_one_invoice(t: &T, s: &Setup, stools: Uuid) {
+    let buyer = uid(&t.insert("Customer", json!({"customer_name": "Second-hand Seats"})).await);
+    let sale = t
+        .insert(
+            "AssetDisposal",
+            json!({"asset": stools.to_string(), "disposal_type": "Sell", "disposal_date": "2026-03-31", "customer": buyer.to_string(), "sale_amount": "500", "units": 2}),
+        )
+        .await;
+    let sale = uid(&sale);
+    let made = t.k.run_action(&t.admin, "AssetDisposal", sale, "make_sales_invoice", json!({})).await.expect("invoice");
+    let si = linked(made.as_object().unwrap(), "id");
+    t.submit("SalesInvoice", si).await;
+    let done = t.get("AssetDisposal", sale).await;
+    assert_eq!(done["docstatus"], json!(1), "the invoice submitted the disposal");
+    let part = linked(&done, "asset");
+    assert_ne!(part, stools);
+    assert_eq!(t.get("Asset", part).await["status"], json!("Sold"));
+    assert_eq!(t.get("Asset", stools).await["asset_quantity"], json!(5));
+    assert_eq!(
+        (dec(&done["gross_amount"]), dec(&done["accumulated_depreciation"]), dec(&done["net_book_value"]), dec(&done["proceeds"]), dec(&done["gain_or_loss"])),
+        (n("1000"), n("400"), n("600"), n("500"), n("-100"))
+    );
+    assert_eq!(t.postings(sale).await, 1, "one disposal entry");
+    let furniture = t.account(s.company, "Furniture and Fixtures").await;
+    assert_eq!(t.gl_for(furniture, &[si, sale]).await, n("-1000"), "the invoice and the disposal take out the part's cost");
+    t.balanced(s.company, None).await;
+}
+
+async fn a_split_through_the_gate_repeats_safely(t: &T, stools: Uuid) {
+    let call = || Invocation::new("assets.asset.split_asset", json!({"id": stools.to_string(), "params": {"split_qty": 1}})).key("split-1");
+    let once = t.k.invoke(&t.admin, call()).await.expect("split");
+    assert!(!once.repeated);
+    let again = t.k.invoke(&t.admin, call()).await.expect("repeat");
+    assert!(again.repeated, "the second answer is the first's");
+    assert_eq!(again.result["asset"], once.result["asset"]);
+    assert_eq!(t.get("Asset", stools).await["asset_quantity"], json!(4));
+    assert_eq!(t.list("Asset", &json!({"split_from": stools.to_string()})).await.len(), 3, "the scrap's, the sale's and this one");
+}
+
+/// Two partial disposals of the 4 stools left, drafted together: 1, then 4. The second waits for the
+/// first, then finds 3 and is refused; neither posts twice.
+async fn a_partial_disposal_submitted_twice_posts_once(t: &T, s: &Setup, stools: Uuid) {
+    let draft = |units: i64| json!({"asset": stools.to_string(), "disposal_type": "Scrap", "disposal_date": "2026-03-31", "units": units});
+    let one = uid(&t.insert("AssetDisposal", draft(1)).await);
+    let four = uid(&t.insert("AssetDisposal", draft(4)).await);
+    let mut first = t.k.db.tenant_tx(t.tenant).await.unwrap();
+    t.k.submit_tx(&t.admin, &mut first, "AssetDisposal", one, None).await.expect("the first");
+    let (k, admin) = (t.k.clone(), t.admin.clone());
+    let other = tokio::spawn(async move { k.submit(&admin, "AssetDisposal", four, None).await });
+    assert!(holds_up(&t.k, &mut first, &other).await, "the second waits for the first");
+    first.commit().await.unwrap();
+    let late = other.await.unwrap();
+    assert!(matches!(late, Err(ref e) if validation(e, "units")), "3 are left, not 4: {late:?}");
+    let again = t.k.submit(&t.admin, "AssetDisposal", one, None).await;
+    assert!(again.is_err(), "a disposal is submitted once: {again:?}");
+    assert_eq!((t.postings(one).await, t.postings(four).await), (1, 0));
+    assert_eq!(t.get("Asset", stools).await["asset_quantity"], json!(3));
+    assert_eq!(t.list("Asset", &json!({"split_from": stools.to_string()})).await.len(), 4);
+    t.balanced(s.company, None).await;
+}
+
+/// A second company of the same currency (its chart, years and a machinery category with accounts in
+/// both), a third in another currency, and the accounts a transfer carries what is owed on.
+struct Trade {
+    b: Uuid,
+    c: Uuid,
+    machinery: Uuid,
+    tools: Uuid,
+    owed: Uuid,
+    owes: Uuid,
+}
+
+async fn trade(t: &T, s: &Setup) -> Trade {
+    let inr = t.find_one("Currency", json!({"code": "INR"})).await;
+    let usd = t.find_one("Currency", json!({"code": "USD"})).await;
+    let b = uid(&t.insert("Company", json!({"company_name": "Acme Trading", "abbr": "AT", "default_currency": inr["id"]})).await);
+    let c = uid(&t.insert("Company", json!({"company_name": "Acme Inc", "abbr": "AINC", "default_currency": usd["id"]})).await);
+    for y in 2019..=2026 {
+        if t.list("FiscalYear", &json!({"company": b.to_string(), "start_date": format!("{y}-04-01")})).await.is_empty() {
+            t.insert("FiscalYear", json!({"year_name": format!("AT {y}-{:02}", (y + 1) % 100), "company": b.to_string(), "start_date": format!("{y}-04-01"), "end_date": format!("{}-03-31", y + 1)}))
+                .await;
+        }
+    }
+    let plant = |co: Uuid| async move { t.account(co, "Plant and Machinery").await };
+    let (pa, pb) = (plant(s.company).await, plant(b).await);
+    let machinery = uid(&t
+        .insert(
+            "AssetCategory",
+            json!({"category_name": "Machinery", "total_number_of_depreciations": 4,
+                   "accounts": [{"company": s.company.to_string(), "fixed_asset_account": pa.to_string()}, {"company": b.to_string(), "fixed_asset_account": pb.to_string()}]}),
+        )
+        .await);
+    let tools = uid(&t
+        .insert("AssetCategory", json!({"category_name": "Tools", "total_number_of_depreciations": 4, "accounts": [{"company": s.company.to_string(), "fixed_asset_account": pa.to_string()}]}))
+        .await);
+    Trade { b, c, machinery, tools, owed: t.account(s.company, "Accrued Income").await, owes: t.account(b, "Accrued Expenses").await }
+}
+
+/// A machine of 12,000 in the first company, straight over four years from 2023 (31 Dec each).
+async fn machine(t: &T, s: &Setup, tr: &Trade, name: &str, extra: Value) -> Uuid {
+    let mut v = asset(
+        s,
+        json!({"asset_name": name, "asset_category": tr.machinery.to_string(), "purchase_date": "2023-01-01", "gross_purchase_amount": "12000",
+               "total_number_of_depreciations": 4, "start_convention": "Full First Period", "depreciation_start_date": "2023-12-31"}),
+    );
+    for (k, x) in extra.as_object().unwrap() {
+        v[k] = x.clone();
+    }
+    let m = uid(&t.insert("Asset", v).await);
+    t.submit("Asset", m).await;
+    m
+}
+
+fn transfer(s: &Setup, tr: &Trade, asset: Uuid, on: &str) -> Value {
+    json!({"asset": asset.to_string(), "disposal_type": "Transfer", "disposal_date": on, "to_company": tr.b.to_string(), "to_location": s.location.to_string(),
+           "transfer_account": tr.owed.to_string(), "to_transfer_account": tr.owes.to_string()})
+}
+
+/// Out on 30 Jun 2025: 2023 and 2024 (3,000 each) and 181 of 2025's 365 days (1,487.67) booked;
+/// 4,512.33 crosses, and the second company spreads it over 2025 and 2026.
+async fn an_asset_moves_between_companies_at_book_value(t: &T, s: &Setup, tr: &Trade) -> Uuid {
+    let m = machine(t, s, tr, "Lathe", json!({})).await;
+    let d = uid(&t.insert("AssetDisposal", transfer(s, tr, m, "2025-06-30")).await);
+    t.submit("AssetDisposal", d).await;
+    let done = t.get("AssetDisposal", d).await;
+    assert_eq!(
+        (dec(&done["gross_amount"]), dec(&done["accumulated_depreciation"]), dec(&done["net_book_value"]), dec(&done["proceeds"]), dec(&done["gain_or_loss"])),
+        (n("12000"), n("7487.67"), n("4512.33"), n("4512.33"), Decimal::ZERO)
+    );
+    assert!(done["disposal_account"].is_null(), "no gain or loss account");
+    let a = t.get("Asset", m).await;
+    assert_eq!(a["status"], json!("Transferred"));
+    let b = t.get("Asset", linked(&done, "new_asset")).await;
+    assert_eq!(
+        (b["company"].clone(), b["transferred_from"].clone(), b["docstatus"].clone(), b["status"].clone()),
+        (json!(tr.b.to_string()), json!(m.to_string()), json!(1), json!("Partially Depreciated"))
+    );
+    assert_eq!(
+        (dec(&b["gross_purchase_amount"]), dec(&b["opening_accumulated_depreciation"]), dec(&b["value_after_depreciation"])),
+        (n("12000"), n("7487.67"), n("4512.33"))
+    );
+    assert_eq!(plan(&b, None), [("2025-12-31".to_string(), n("2256.17"), false), ("2026-12-31".to_string(), n("2256.16"), false)], "ends at salvage");
+    assert_eq!(t.postings(d).await, 2, "one document, an entry in each company");
+    let (pa, pb) = (t.account(s.company, "Plant and Machinery").await, t.account(tr.b, "Plant and Machinery").await);
+    assert_eq!((t.gl_for(pa, &[d]).await, t.gl_for(pb, &[d]).await), (n("-12000"), n("12000")), "the cost leaves one and enters the other");
+    let acc = |co: Uuid| async move { t.account(co, "Accumulated Depreciation").await };
+    let (acc_a, acc_b) = (acc(s.company).await, acc(tr.b).await);
+    assert_eq!((t.gl_for(acc_a, &[d]).await, t.gl_for(acc_b, &[d]).await), (n("7487.67"), n("-7487.67")));
+    assert_eq!((t.gl_for(tr.owed, &[d]).await, t.gl_for(tr.owes, &[d]).await), (n("4512.33"), n("-4512.33")), "owed at the net book value");
+    t.balanced(s.company, None).await;
+    t.balanced(tr.b, None).await;
+    d
+}
+
+/// A tax book over three years: 4,000 a year, 9,983.56 by 30 Jun 2025; the second company's tax row
+/// opens at that and carries the 2,016.44 left; the book's own entries mirror 2,495.89.
+async fn a_finance_book_crosses_with_its_own_value(t: &T, s: &Setup, tr: &Trade) {
+    let m = machine(
+        t,
+        s,
+        tr,
+        "Press",
+        json!({"finance_books": [{"finance_book": s.tax.to_string(), "total_number_of_depreciations": 3, "depreciation_start_date": "2023-12-31"}]}),
+    )
+    .await;
+    let d = uid(&t.insert("AssetDisposal", transfer(s, tr, m, "2025-06-30")).await);
+    t.submit("AssetDisposal", d).await;
+    let done = t.get("AssetDisposal", d).await;
+    let in_book = &done["book_values"][0];
+    assert_eq!((dec(&in_book["net_book_value"]), dec(&in_book["gain_or_loss"])), (n("2016.44"), Decimal::ZERO));
+    let b = t.get("Asset", linked(&done, "new_asset")).await;
+    let row = rows(&b, "finance_books").into_iter().find(|r| r["finance_book"] == json!(s.tax.to_string())).expect("the tax book crosses");
+    assert_eq!((dec(&row["opening_accumulated_depreciation"]), dec(&row["value_after_depreciation"])), (n("9983.56"), n("2016.44")));
+    assert_eq!(unbooked(&b, Some(s.tax)), n("2016.44"), "its plan ends at salvage");
+    assert_eq!(t.postings(d).await, 4, "the common entry and the book's own, in each company");
+    // Summed over every entry, as the tax book sees them.
+    assert_eq!((t.gl_for(tr.owed, &[d]).await, t.gl_for(tr.owes, &[d]).await), (n("2016.44"), n("-2016.44")));
+    for co in [s.company, tr.b] {
+        t.balanced(co, None).await;
+        t.balanced(co, Some(s.tax)).await;
+    }
+}
+
+/// Cancelling takes the second company's asset back with its entries; once it booked a period that
+/// goes too; once it was scrapped there, the cancel is refused in its words.
+async fn a_transfer_is_undone_whole(t: &T, s: &Setup, tr: &Trade, first: Uuid) {
+    let done = t.get("AssetDisposal", first).await;
+    let (m, b) = (linked(&done, "asset"), linked(&done, "new_asset"));
+    t.cancel("AssetDisposal", first).await;
+    assert_eq!(t.get("Asset", b).await["docstatus"], json!(2), "the second company's asset is cancelled");
+    let a = t.get("Asset", m).await;
+    assert_eq!((a["status"].clone(), a["disposal"].clone()), (json!("Partially Depreciated"), Value::Null));
+    assert_eq!(unbooked(&a, None), dec(&a["value_after_depreciation"]), "its plan is back");
+    let pb = t.account(tr.b, "Plant and Machinery").await;
+    assert_eq!(t.gl_for(pb, &[first]).await, Decimal::ZERO, "both entries reversed");
+
+    let again = uid(&t.insert("AssetDisposal", transfer(s, tr, m, "2025-06-30")).await);
+    t.submit("AssetDisposal", again).await;
+    let b = linked(&t.get("AssetDisposal", again).await, "new_asset");
+    t.upkeep().await;
+    assert!(t.entries(b).await >= 1, "the second company booked 2025");
+    t.cancel("AssetDisposal", again).await;
+    assert_eq!(t.entries(b).await, 0, "and that entry is reversed with it");
+
+    let third = uid(&t.insert("AssetDisposal", transfer(s, tr, m, "2025-06-30")).await);
+    t.submit("AssetDisposal", third).await;
+    let b = linked(&t.get("AssetDisposal", third).await, "new_asset");
+    let scrap = uid(&t.insert("AssetDisposal", json!({"asset": b.to_string(), "disposal_type": "Scrap", "disposal_date": "2025-12-31"})).await);
+    t.submit("AssetDisposal", scrap).await;
+    let refused = t.k.cancel(&t.admin, "AssetDisposal", third, None).await;
+    assert!(matches!(refused, Err(Error::Invalid(ref m)) if m.contains("sold or scrapped")), "{refused:?}");
+    assert_eq!(t.get("Asset", m).await["status"], json!("Transferred"), "nothing undone");
+}
+
+async fn transfers_that_must_be_refused(t: &T, s: &Setup, tr: &Trade) {
+    let m = machine(t, s, tr, "Drill", json!({})).await;
+    let try_ = |v: Value| async move { t.k.insert(&t.admin, "AssetDisposal", obj(v)).await };
+    let mut v = transfer(s, tr, m, "2025-06-30");
+    v["to_company"] = json!(s.company.to_string());
+    assert!(matches!(try_(v).await, Err(ref e) if validation(e, "asset movement")), "the same company");
+    let mut v = transfer(s, tr, m, "2025-06-30");
+    v["to_company"] = json!(tr.c.to_string());
+    assert!(matches!(try_(v).await, Err(ref e) if validation(e, "currencies")), "another currency");
+    let mut v = transfer(s, tr, m, "2025-06-30");
+    v["transfer_account"] = json!(tr.owes.to_string());
+    assert!(matches!(try_(v).await, Err(ref e) if validation(e, "transfer_account")), "an account of the other company");
+    let tool = machine(t, s, tr, "Saw", json!({"asset_category": tr.tools.to_string()})).await;
+    let none = try_(transfer(s, tr, tool, "2025-06-30")).await;
+    assert!(matches!(none, Err(ref e) if validation(e, "has no accounts")), "{none:?}");
+
+    let d = uid(&t.insert("AssetDisposal", transfer(s, tr, m, "2025-06-30")).await);
+    let id = t.k.create_user(&t.admin, "only-a@acme.test", "only-a@acme.test", Some("Correct-Horse-9"), &["Asset Manager".into()], false).await.expect("user");
+    t.k.set_user_scopes(&t.admin, id, "Company", &[s.company], Some(s.company)).await.expect("scopes");
+    let only_a = t.k.load_ctx(t.tenant, id, None, "it".into()).await.expect("ctx");
+    let scoped = t.k.submit(&only_a, "AssetDisposal", d, None).await;
+    assert!(scoped.is_err(), "a person who may not make an asset in the receiving company cannot send one there");
+    let user = t.user("transfer-user@acme.test", "Asset User").await;
+    let by_user = t.k.submit(&user, "AssetDisposal", d, None).await;
+    assert!(matches!(by_user, Err(Error::Forbidden(_) | Error::NotFound(_))), "{by_user:?}");
+    assert_eq!(t.get("AssetDisposal", d).await["docstatus"], json!(0));
+    assert_eq!(t.get("Asset", m).await["status"], json!("Submitted"), "nothing moved");
+    assert!(t.list("Asset", &json!({"transferred_from": m.to_string()})).await.is_empty());
+}
+
+async fn submitting_twice_posts_once(t: &T, s: &Setup, tr: &Trade) {
+    let m = machine(t, s, tr, "Mill", json!({})).await;
+    let d = uid(&t.insert("AssetDisposal", transfer(s, tr, m, "2025-06-30")).await);
+    let mut first = t.k.db.tenant_tx(t.tenant).await.unwrap();
+    t.k.submit_tx(&t.admin, &mut first, "AssetDisposal", d, None).await.expect("the first");
+    let (k, admin) = (t.k.clone(), t.admin.clone());
+    let other = tokio::spawn(async move { k.submit(&admin, "AssetDisposal", d, None).await });
+    assert!(holds_up(&t.k, &mut first, &other).await, "the second waits for the first");
+    first.commit().await.unwrap();
+    let late = other.await.unwrap();
+    assert!(matches!(late, Err(Error::Invalid(ref m)) if m.contains("only draft")), "{late:?}");
+    assert_eq!(t.postings(d).await, 2, "two entries, once");
+    assert_eq!(t.list("Asset", &json!({"transferred_from": m.to_string()})).await.len(), 1);
+}
+
+async fn three_units_cross_and_seven_stay(t: &T, s: &Setup, tr: &Trade) {
+    let group = machine(t, s, tr, "Pumps", json!({"asset_quantity": 10})).await;
+    let mut v = transfer(s, tr, group, "2025-06-30");
+    v["units"] = json!(3);
+    let d = uid(&t.insert("AssetDisposal", v).await);
+    t.submit("AssetDisposal", d).await;
+    let done = t.get("AssetDisposal", d).await;
+    let (part, b) = (t.get("Asset", linked(&done, "asset")).await, t.get("Asset", linked(&done, "new_asset")).await);
+    assert_eq!(
+        (part["asset_quantity"].clone(), part["status"].clone(), part["split_from"].clone()),
+        (json!(3), json!("Transferred"), json!(group.to_string()))
+    );
+    assert_eq!((b["asset_quantity"].clone(), dec(&b["gross_purchase_amount"]), dec(&b["value_after_depreciation"])), (json!(3), n("3600"), n("1353.70")));
+    let g = t.get("Asset", group).await;
+    assert_eq!((g["asset_quantity"].clone(), dec(&g["gross_purchase_amount"])), (json!(7), n("8400")));
+}
+
+async fn the_register_follows(t: &T, s: &Setup, tr: &Trade, d: Uuid) {
+    let done = t.get("AssetDisposal", d).await;
+    let (a, b) = (done["asset"].clone(), done["new_asset"].clone());
+    let register = |co: Uuid| async move {
+        let p: HashMap<String, String> =
+            [("company", co.to_string()), ("as_of", "2025-07-01".to_string())].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        ferrum_domain::reports::run(&t.k, &t.admin, "fixed_asset_register", &p).await.expect("register")
+    };
+    let ids = |r: &Value| r["rows"].as_array().unwrap().iter().map(|x| x["asset_id"].clone()).collect::<Vec<_>>();
+    assert!(!ids(&register(s.company).await).contains(&a), "gone from the first company");
+    assert!(ids(&register(tr.b).await).contains(&b), "in the second");
+    let p: HashMap<String, String> = [
+        ("company", s.company.to_string()),
+        ("disposal_type", "Transfer".to_string()),
+        ("from_date", "2025-04-01".to_string()),
+        ("to_date", "2026-03-31".to_string()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    let out = ferrum_domain::reports::run(&t.k, &t.admin, "asset_disposal_gain_loss", &p).await.expect("disposals");
+    let row = out["rows"].as_array().unwrap().iter().find(|r| r["disposal_id"] == json!(d.to_string())).cloned().expect("listed");
+    assert_eq!(dec(&row["gain_or_loss"]), Decimal::ZERO);
+}
+
+/// A supplier, and boilers: a category that books purchases to capital work in progress, yearly.
+struct Buying {
+    supplier: Uuid,
+    boiler: Uuid,
+}
+
+async fn buying(t: &T, s: &Setup) -> Buying {
+    let plant = t.account(s.company, "Plant and Machinery").await;
+    let boilers = uid(&t
+        .insert(
+            "AssetCategory",
+            json!({"category_name": "Boilers", "total_number_of_depreciations": 5, "frequency_of_depreciation": 12, "start_convention": "Full First Period",
+                   "enable_cwip_accounting": true, "accounts": [{"company": s.company.to_string(), "fixed_asset_account": plant.to_string()}]}),
+        )
+        .await);
+    let products = t.find_one("ItemGroup", json!({"group_name": "Products"})).await;
+    let nos = t.find_one("Uom", json!({"uom_name": "Nos"})).await;
+    let boiler = uid(&t
+        .insert(
+            "Item",
+            json!({"item_code": "BOILER", "item_name": "boiler", "item_group": products["id"], "stock_uom": nos["id"], "is_stock_item": false,
+                   "fa_is_fixed_asset": true, "fa_asset_category": boilers.to_string()}),
+        )
+        .await);
+    let supplier = uid(&t.insert("Supplier", json!({"supplier_name": "Heat Works"})).await);
+    Buying { supplier, boiler }
+}
+
+/// One line of `rate` for a boiler; with `add_to`, added to that asset instead of drafting one.
+fn invoice(s: &Setup, by: &Buying, bill: &str, on: &str, rate: &str, add_to: Option<Uuid>) -> Value {
+    let mut line = json!({"item": by.boiler.to_string(), "qty": "1", "price_list_rate": rate});
+    match add_to {
+        Some(a) => line["fa_add_to_asset"] = json!(a.to_string()),
+        None => line["fa_asset_location"] = json!(s.location.to_string()),
+    }
+    json!({"company": s.company.to_string(), "supplier": by.supplier.to_string(), "bill_no": bill, "posting_date": on, "items": [line]})
+}
+
+async fn bought(t: &T, v: Value) -> Uuid {
+    let pi = uid(&t.insert("PurchaseInvoice", v).await);
+    t.submit("PurchaseInvoice", pi).await;
+    pi
+}
+
+/// A boiler of 50,000, its installation (4,000) and its freight (1,000) on three invoices: one draft
+/// of 55,000, moved out of capital work in progress in one entry when it is submitted.
+async fn a_draft_asset_collects_three_invoices(t: &T, s: &Setup, by: &Buying) -> Uuid {
+    let first = bought(t, invoice(s, by, "HW-1", "2025-04-10", "50000", None)).await;
+    let boiler = uid(&t.find_one("Asset", json!({"purchase_invoice": first.to_string()})).await);
+    let install = bought(t, invoice(s, by, "HW-2", "2025-04-12", "4000", Some(boiler))).await;
+    let freight = bought(t, invoice(s, by, "HW-3", "2025-04-12", "1000", Some(boiler))).await;
+    let draft = t.get("Asset", boiler).await;
+    assert_eq!((dec(&draft["gross_purchase_amount"]), rows(&draft, "additional_purchases").len(), draft["docstatus"].clone()), (n("55000"), 2, json!(0)));
+    let cwip = t.account(s.company, "Capital Work in Progress").await;
+    let invoices = [first, install, freight];
+    assert_eq!(t.gl_for(cwip, &invoices).await, n("55000"), "every line booked to capital work in progress");
+    t.submit("Asset", boiler).await;
+    assert_eq!(t.postings(boiler).await, 1, "one capitalization entry");
+    let mut all = invoices.to_vec();
+    all.push(boiler);
+    assert_eq!(t.gl_for(cwip, &all).await, Decimal::ZERO, "capital work in progress is back to zero");
+    assert_eq!(t.gl_for(t.account(s.company, "Plant and Machinery").await, &[boiler]).await, n("55000"));
+    boiler
+}
+
+/// 2,400 more on the boiler in service: the invoice books it to the boiler's own account, Assets posts
+/// nothing, the rest of the plan carries it.
+async fn an_invoice_adds_cost_to_an_asset_in_service(t: &T, s: &Setup, by: &Buying, boiler: Uuid) -> (Uuid, Vec<(String, Decimal, bool)>) {
+    t.upkeep().await;
+    let before = t.get("Asset", boiler).await;
+    let plan_before = plan(&before, None);
+    let v = invoice(s, by, "HW-4", "2026-03-31", "2400", Some(boiler));
+    let pi = uid(&t.insert("PurchaseInvoice", v).await);
+    let plant = t.account(s.company, "Plant and Machinery").await;
+    assert_eq!(rows(&t.get("PurchaseInvoice", pi).await, "items")[0]["expense_account"], json!(plant.to_string()), "the boiler's own fixed asset account");
+    t.submit("PurchaseInvoice", pi).await;
+    assert_eq!(t.postings(boiler).await, 1, "Assets posted nothing of its own");
+    let after = t.get("Asset", boiler).await;
+    assert_eq!(dec(&after["total_asset_cost"]), dec(&before["total_asset_cost"]) + n("2400"));
+    assert_eq!(unbooked(&after, None), unbooked(&before, None) + n("2400"), "the rows left carry it");
+    assert_eq!(unbooked(&after, None), dec(&after["value_after_depreciation"]) - dec(&after["salvage_value"]), "and end at salvage");
+    let row = rows(&after, "additional_purchases").into_iter().find(|r| r["purchase_invoice"] == json!(pi.to_string())).expect("its row");
+    assert_eq!((dec(&row["amount"]), row["in_service"].clone()), (n("2400"), json!(true)));
+    let p: HashMap<String, String> =
+        [("company", s.company.to_string()), ("as_of", "2026-03-31".to_string())].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    let register = ferrum_domain::reports::run(&t.k, &t.admin, "fixed_asset_register", &p).await.expect("register");
+    let line = register["rows"].as_array().unwrap().iter().find(|r| r["asset_id"] == json!(boiler.to_string())).cloned().expect("listed");
+    assert_eq!(dec(&line["cost"]), t.gl_for(plant, &[boiler, pi]).await, "the register ties to the ledger");
+    (pi, plan_before)
+}
+
+async fn cancelling_the_later_invoice_takes_it_back(t: &T, s: &Setup, boiler: Uuid, pi: Uuid, plan_before: &[(String, Decimal, bool)]) {
+    t.cancel("PurchaseInvoice", pi).await;
+    let x = t.get("Asset", boiler).await;
+    assert_eq!((dec(&x["total_asset_cost"]), rows(&x, "additional_purchases").len()), (n("55000"), 2));
+    assert_eq!(plan(&x, None), plan_before, "the plan as it was");
+    assert_eq!(t.gl_for(t.account(s.company, "Plant and Machinery").await, &[pi]).await, Decimal::ZERO);
+}
+
+async fn what_is_refused_when_adding(t: &T, s: &Setup, tr: &Trade, by: &Buying) {
+    let try_ = |v: Value| async move { t.k.insert(&t.admin, "PurchaseInvoice", obj(v)).await };
+    let theirs = t
+        .insert(
+            "Asset",
+            asset(
+                s,
+                json!({"asset_name": "Their press", "company": tr.b.to_string(), "asset_category": tr.machinery.to_string(), "purchase_date": "2024-04-01",
+                       "gross_purchase_amount": "1000", "total_number_of_depreciations": 4}),
+            ),
+        )
+        .await;
+    let other = try_(invoice(s, by, "X-1", "2026-03-31", "100", Some(uid(&theirs)))).await;
+    assert!(matches!(other, Err(ref e) if validation(e, "another company")), "{other:?}");
+    let gone = machine(t, s, tr, "Old boiler", json!({})).await;
+    let scrap = uid(&t.insert("AssetDisposal", json!({"asset": gone.to_string(), "disposal_type": "Scrap", "disposal_date": "2025-06-30"})).await);
+    t.submit("AssetDisposal", scrap).await;
+    let scrapped = try_(invoice(s, by, "X-2", "2026-03-31", "100", Some(gone))).await;
+    assert!(matches!(scrapped, Err(ref e) if validation(e, "scrapped")), "{scrapped:?}");
+    let done = machine(t, s, tr, "Spent", json!({"opening_accumulated_depreciation": "12000", "opening_number_of_booked_depreciations": 4})).await;
+    let late = uid(&t.insert("PurchaseInvoice", invoice(s, by, "X-3", "2026-03-31", "100", Some(done))).await);
+    let no_periods = t.k.submit(&t.admin, "PurchaseInvoice", late, None).await;
+    assert!(matches!(no_periods, Err(ref e) if validation(e, "no depreciation periods left")), "{no_periods:?}");
+    let buyer = t.user("buyer@acme.test", "Purchase User").await;
+    let unseen = t.k.insert(&buyer, "PurchaseInvoice", obj(invoice(s, by, "X-4", "2026-03-31", "100", Some(done)))).await;
+    assert!(matches!(unseen, Err(ref e) if validation(e, "fa_add_to_asset")), "a buyer who cannot read the asset: {unseen:?}");
+
+    // A draft made by one invoice and added to by another.
+    let first = bought(t, invoice(s, by, "Y-1", "2025-05-01", "8000", None)).await;
+    let draft = uid(&t.find_one("Asset", json!({"purchase_invoice": first.to_string()})).await);
+    let second = bought(t, invoice(s, by, "Y-2", "2025-05-02", "500", Some(draft))).await;
+    let refused = t.k.cancel(&t.admin, "PurchaseInvoice", first, None).await;
+    assert!(matches!(refused, Err(Error::Invalid(ref m)) if m.contains("also carries invoice")), "{refused:?}");
+    let deleted = t.k.delete(&t.admin, "Asset", draft, None).await;
+    assert!(deleted.is_err(), "the draft stays while its invoices stand: {deleted:?}");
+    t.cancel("PurchaseInvoice", second).await;
+    assert_eq!(dec(&t.get("Asset", draft).await["gross_purchase_amount"]), n("8000"), "taken back from the draft");
+    let third = bought(t, invoice(s, by, "Y-3", "2025-05-03", "700", Some(draft))).await;
+    t.submit("Asset", draft).await;
+    let refused = t.k.cancel(&t.admin, "PurchaseInvoice", third, None).await;
+    assert!(matches!(refused, Err(Error::Invalid(ref m)) if m.contains("are submitted")), "{refused:?}");
+    let edit = t.k.update(&t.admin, "Asset", draft, obj(json!({"gross_purchase_amount": "1"})), None).await;
+    assert!(edit.is_err(), "a person still cannot change an invoice-made cost: {edit:?}");
+
+    // Added in service, then split: the cost was shared out.
+    let pair = machine(t, s, tr, "Pair of pumps", json!({"asset_quantity": 2})).await;
+    let added = bought(t, invoice(s, by, "Z-1", "2026-03-31", "1000", Some(pair))).await;
+    t.k.run_action(&t.admin, "Asset", pair, "split_asset", json!({"split_qty": 1})).await.expect("split");
+    let refused = t.k.cancel(&t.admin, "PurchaseInvoice", added, None).await;
+    assert!(matches!(refused, Err(Error::Invalid(ref m)) if m.contains("was split after")), "{refused:?}");
+}
+
+/// Two invoices adding to the boiler at once: the second waits for the first; both rows, both amounts.
+async fn two_invoices_at_once(t: &T, s: &Setup, by: &Buying, boiler: Uuid) {
+    let cost = dec(&t.get("Asset", boiler).await["gross_purchase_amount"]);
+    let one = uid(&t.insert("PurchaseInvoice", invoice(s, by, "W-1", "2026-03-31", "300", Some(boiler))).await);
+    let two = uid(&t.insert("PurchaseInvoice", invoice(s, by, "W-2", "2026-03-31", "200", Some(boiler))).await);
+    let mut first = t.k.db.tenant_tx(t.tenant).await.unwrap();
+    t.k.submit_tx(&t.admin, &mut first, "PurchaseInvoice", one, None).await.expect("the first");
+    let (k, admin) = (t.k.clone(), t.admin.clone());
+    let other = tokio::spawn(async move { k.submit(&admin, "PurchaseInvoice", two, None).await });
+    assert!(holds_up(&t.k, &mut first, &other).await, "the second waits for the boiler");
+    first.commit().await.unwrap();
+    other.await.unwrap().expect("the second");
+    let x = t.get("Asset", boiler).await;
+    assert_eq!(dec(&x["gross_purchase_amount"]), cost + n("500"));
+    let mine: Vec<Value> = rows(&x, "additional_purchases").iter().map(|r| r["purchase_invoice"].clone()).collect();
+    assert!(mine.contains(&json!(one.to_string())) && mine.contains(&json!(two.to_string())), "{mine:?}");
+    assert_eq!(unbooked(&x, None), dec(&x["value_after_depreciation"]) - dec(&x["salvage_value"]));
+}
+
+fn repair(asset: Uuid, expenses: Uuid, extra: Value) -> Value {
+    let mut v = json!({"asset": asset.to_string(), "failure_date": "2026-03-10", "description": "Spindle", "repair_status": "Completed", "completion_date": "2026-03-31",
+                       "expense_account": expenses.to_string(),
+                       "labour": [{"technician": "fixer@acme.test", "work_date": "2026-03-30", "hours": "2.5", "hourly_rate": "37.33"},
+                                  {"technician": "helper@acme.test", "work_date": "2026-03-31", "hours": "1", "hourly_rate": "56.67"}]});
+    for (k, x) in extra.as_object().unwrap() {
+        v[k] = x.clone();
+    }
+    v
+}
+
+/// 2.5 hours at 37.33 is 93.325, 93.33 to the cent; with an hour at 56.67, 150.00 of labour.
+async fn labour_is_costed_exactly(t: &T, s: &Setup, tr: &Trade) -> Uuid {
+    let grinder = machine(t, s, tr, "Grinder", json!({})).await;
+    let expenses = t.account(s.company, "Administrative Expenses").await;
+    let draft = t.insert("AssetRepair", repair(grinder, expenses, json!({"repair_cost": "500", "capitalize_repair_cost": true}))).await;
+    let labour: Vec<Decimal> = rows(&draft, "labour").iter().map(|r| dec(&r["amount"])).collect();
+    assert_eq!(labour, [n("93.33"), n("56.67")]);
+    assert_eq!(dec(&draft["labour_cost"]), n("150"));
+    let rate =
+        t.k.insert(
+            &t.admin,
+            "AssetRepair",
+            obj(repair(grinder, expenses, json!({"labour": [{"technician": "a@acme.test", "hours": "1", "hourly_rate": "1.001"}]}))),
+        )
+        .await;
+    assert!(matches!(rate, Err(ref e) if validation(e, "hourly_rate")), "{rate:?}");
+    let future = (chrono::Utc::now().date_naive() + chrono::Duration::days(3)).to_string();
+    let later = t
+        .k
+        .insert(&t.admin, "AssetRepair", obj(repair(grinder, expenses, json!({"labour": [{"technician": "a@acme.test", "work_date": future, "hours": "1"}]}))))
+        .await;
+    assert!(matches!(later, Err(ref e) if validation(e, "work_date")), "{later:?}");
+    uid(&draft)
+}
+
+/// 500 of cost and 150 of labour, capitalized: 650 into the grinder, by one entry; cancelled, all back.
+async fn a_capitalized_repair_carries_its_labour(t: &T, s: &Setup, fix: Uuid) {
+    let grinder = linked(&t.get("AssetRepair", fix).await, "asset");
+    let cost = dec(&t.get("Asset", grinder).await["total_asset_cost"]);
+    t.submit("AssetRepair", fix).await;
+    let done = t.get("AssetRepair", fix).await;
+    assert_eq!(dec(&done["total_repair_cost"]), n("650"), "cost, parts and labour");
+    let after = t.get("Asset", grinder).await;
+    assert_eq!(dec(&after["total_asset_cost"]), cost + n("650"));
+    assert_eq!(unbooked(&after, None), dec(&after["value_after_depreciation"]) - dec(&after["salvage_value"]));
+    let plant = t.account(s.company, "Plant and Machinery").await;
+    assert_eq!((t.gl_for(plant, &[fix]).await, t.postings(fix).await), (n("650"), 1));
+    let p: HashMap<String, String> =
+        [("company", s.company.to_string()), ("as_of", "2026-03-31".to_string())].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    let register = ferrum_domain::reports::run(&t.k, &t.admin, "fixed_asset_register", &p).await.expect("register");
+    let line = register["rows"].as_array().unwrap().iter().find(|r| r["asset_id"] == json!(grinder.to_string())).cloned().expect("listed");
+    assert_eq!(dec(&line["cost"]), cost + n("650"), "the register counts the same figure");
+    t.cancel("AssetRepair", fix).await;
+    assert_eq!(dec(&t.get("Asset", grinder).await["total_asset_cost"]), cost);
+    assert_eq!(t.gl_for(plant, &[fix]).await, Decimal::ZERO);
+}
+
+async fn labour_alone_posts_nothing(t: &T, s: &Setup, tr: &Trade) {
+    let lathe = machine(t, s, tr, "Small lathe", json!({})).await;
+    let expenses = t.account(s.company, "Administrative Expenses").await;
+    let fix = uid(&t.insert("AssetRepair", repair(lathe, expenses, json!({}))).await);
+    t.submit("AssetRepair", fix).await;
+    assert_eq!(dec(&t.get("AssetRepair", fix).await["total_repair_cost"]), n("150"));
+    assert_eq!(t.postings(fix).await, 0, "labour that is not capitalized posts nothing");
+}
+
+async fn downtime_is_kept(t: &T, s: &Setup, tr: &Trade) {
+    let press = machine(t, s, tr, "Small press", json!({})).await;
+    let expenses = t.account(s.company, "Administrative Expenses").await;
+    let down = t
+        .insert(
+            "AssetRepair",
+            repair(press, expenses, json!({"repair_status": "Pending", "downtime_start": "2026-03-10T08:00:00Z", "downtime_end": "2026-03-10T14:30:00Z"})),
+        )
+        .await;
+    assert_eq!(dec(&down["downtime_hours"]), n("6.5"));
+    let backwards =
+        t.k.insert(
+            &t.admin,
+            "AssetRepair",
+            obj(repair(press, expenses, json!({"repair_status": "Pending", "downtime_start": "2026-03-10T14:30:00Z", "downtime_end": "2026-03-10T08:00:00Z"}))),
+        )
+        .await;
+    assert!(matches!(backwards, Err(ref e) if validation(e, "back up before")), "{backwards:?}");
+}
+
+async fn erasure_finds_a_technician(t: &T) {
+    let found = t.k.personal_data(&t.admin, "fixer@acme.test").await.expect("personal data");
+    let repairs: Vec<&Value> = found["records"].as_array().unwrap().iter().filter(|r| r["entity"] == json!("AssetRepair")).collect();
+    assert!(!repairs.is_empty(), "the repairs they worked on: {}", found["records"]);
+    assert!(repairs.iter().all(|r| r["retained_because"] == json!("Maintenance and cost records")), "kept as cost records");
+}
+
+async fn auditor(t: &T) -> Ctx {
+    t.k.install_packages(t.tenant, &["assets_audit".to_string()]).await.expect("the test's role");
+    t.user("auditor@acme.test", "Asset Auditor").await
+}
+
+async fn register(t: &T, ctx: &Ctx, s: &Setup, pairs: &[(&str, &str)]) -> Result<Value, Error> {
+    let mut p: HashMap<String, String> =
+        [("company".to_string(), s.company.to_string()), ("as_of".to_string(), "2026-03-31".to_string())].into_iter().collect();
+    p.extend(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+    ferrum_domain::reports::run(&t.k, ctx, "fixed_asset_register", &p).await
+}
+
+/// Where an asset is, hidden from the auditor, is neither grouped nor filtered by for them.
+async fn a_report_refuses_grouping_by_a_field_the_caller_cannot_read(t: &T, s: &Setup, auditor: &Ctx) {
+    let location = s.location.to_string();
+    for pairs in [vec![("group_by", "Location")], vec![("location", location.as_str())]] {
+        let r = register(t, auditor, s, &pairs).await;
+        assert!(matches!(r, Err(Error::Forbidden(_))), "{pairs:?} for a caller who cannot read it: {r:?}");
+        register(t, &t.admin, s, &pairs).await.unwrap_or_else(|e| panic!("{pairs:?} for the manager: {e:?}"));
+    }
+    register(t, auditor, s, &[("group_by", "Asset Category")]).await.expect("a readable grouping");
+}
+
+async fn a_report_leaves_out_columns_the_caller_cannot_read(t: &T, s: &Setup, auditor: &Ctx) {
+    let names = |r: &Value| r["columns"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let theirs = register(t, auditor, s, &[]).await.expect("the register");
+    assert!(
+        !names(&theirs).contains(&"location".to_string())
+            && !names(&theirs).contains(&"custodian".to_string())
+            && names(&theirs).contains(&"asset_name".to_string()),
+        "{theirs}"
+    );
+    assert!(theirs["rows"].as_array().unwrap().iter().all(|r| r.get("location").is_none() && r.get("custodian").is_none()), "no value of a column left out");
+    let mine = register(t, &t.admin, s, &[]).await.expect("the register");
+    assert!(names(&mine).contains(&"location".to_string()) && names(&mine).contains(&"custodian".to_string()), "{mine}");
 }

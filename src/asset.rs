@@ -197,7 +197,7 @@ fn row_day(r: &Doc) -> NaiveDate {
 /// finance book made alone.
 async fn changes(tx: &mut Tx, tenant: Uuid, asset: Uuid) -> Result<(Decimal, Decimal, HashMap<Uuid, Decimal>)> {
     let (repairs, adjustments): (Decimal, Decimal) = sqlx::query_as(
-        "select coalesce((select sum(repair_cost + coalesce(parts_cost, 0)) from e_asset_repair where tenant_id = $1 and asset = $2 and docstatus = 1 and capitalize_repair_cost), 0), \
+        "select coalesce((select sum(repair_cost + coalesce(parts_cost, 0) + coalesce(labour_cost, 0)) from e_asset_repair where tenant_id = $1 and asset = $2 and docstatus = 1 and capitalize_repair_cost), 0), \
          coalesce((select sum(difference_amount) from e_asset_value_adjustment where tenant_id = $1 and asset = $2 and docstatus = 1 and finance_book is null), 0)",
     )
     .bind(tenant)
@@ -215,10 +215,17 @@ async fn changes(tx: &mut Tx, tenant: Uuid, asset: Uuid) -> Result<(Decimal, Dec
     Ok((repairs, adjustments, books.into_iter().collect()))
 }
 
+/// What splits carried into (or, negative, out of) the asset's cost in `book`: the common share on
+/// the asset, and the book's own on its row of finance books.
+pub(crate) fn carried(doc: &Doc, book: Book) -> Decimal {
+    let own = book.and_then(|bk| rows(doc, "finance_books").into_iter().find(|r| id(r, "finance_book") == Some(bk))).map(|r| d(&r, "carried_cost"));
+    d(doc, "carried_cost") + own.unwrap_or_default()
+}
+
 /// Fills each schedule's running total and order, and the asset's figures from them: its own on
 /// the asset, each finance book's on its row of finance books.
 fn columns(doc: &mut Doc, repairs: Decimal, adjustments: Decimal, by_book: &HashMap<Uuid, Decimal>) {
-    let cost = d(doc, "gross_purchase_amount") + repairs + adjustments;
+    let cost = d(doc, "gross_purchase_amount") + repairs + adjustments + carried(doc, None);
     let mut figures: HashMap<Book, (Decimal, Decimal, Value)> = HashMap::new();
     for book in every(doc) {
         let opening = d(&as_in(doc, book), "opening_accumulated_depreciation");
@@ -236,7 +243,8 @@ fn columns(doc: &mut Doc, repairs: Decimal, adjustments: Decimal, by_book: &Hash
             }
         }
         put_in(doc, book, list);
-        let cost = cost + book.and_then(|bk| by_book.get(&bk)).copied().unwrap_or_default();
+        let own = book.map(|bk| by_book.get(&bk).copied().unwrap_or_default() + carried(doc, Some(bk)) - carried(doc, None));
+        let cost = cost + own.unwrap_or_default();
         figures.insert(book, (cost, booked, next));
     }
     for t in ["schedule", "book_schedule"] {
@@ -278,7 +286,11 @@ async fn status(tx: &mut Tx, tenant: Uuid, doc: &Doc, exclude: Option<Uuid>) -> 
             .bind(disposal)
             .fetch_optional(&mut **tx)
             .await?;
-        return Ok(if kind.as_deref() == Some("Sell") { "Sold" } else { "Scrapped" });
+        return Ok(match kind.as_deref() {
+            Some("Sell") => "Sold",
+            Some("Transfer") => "Transferred",
+            _ => "Scrapped",
+        });
     }
     let (repair, servicing): (bool, bool) = sqlx::query_as(
         "select exists(select 1 from e_asset_repair where tenant_id = $1 and asset = $2 and docstatus = 0 and repair_status = 'Pending' and id is distinct from $3), \
@@ -330,12 +342,13 @@ pub(crate) async fn refresh(k: &Kernel, ctx: &Ctx, tx: &mut Tx, asset: Uuid, exc
 }
 
 /// Net book value now in `book`: cost (with capitalized repairs and value adjustments, the book's
-/// own among them) less opening and booked depreciation, counting rows booked in memory.
+/// own among them, and what a split carried) less opening and booked depreciation, counting rows
+/// booked in memory.
 pub(crate) async fn net_book_value(tx: &mut Tx, ctx: &Ctx, doc: &Doc, book: Book) -> Result<Decimal> {
     let asset = id(doc, "id").ok_or_else(|| Error::internal("asset without id"))?;
     let (repairs, adjustments, by_book) = changes(tx, ctx.tenant, asset).await?;
     let own = book.and_then(|bk| by_book.get(&bk)).copied().unwrap_or_default();
-    Ok(d(doc, "gross_purchase_amount") + repairs + adjustments + own - accumulated(doc, book))
+    Ok(d(doc, "gross_purchase_amount") + repairs + adjustments + own + carried(doc, book) - accumulated(doc, book))
 }
 
 /// Opening and booked depreciation in `book`, counting rows booked in memory.
@@ -619,8 +632,10 @@ pub(crate) fn extend_life(doc: &mut Doc, months: i64) -> Result<()> {
 /// proportion; the asset keeps what rounding leaves, and each plan's last unbooked row takes what
 /// rounding the rows left over, so every plan still ends exactly at salvage (a manual plan: at its
 /// share of what was planned). Depreciation already booked stays booked by the
-/// entries that booked it, which the two then share, so neither can undo it. Repairs and value
-/// adjustments belong to one asset: an asset they changed is not split.
+/// entries that booked it, which the two then share, so neither can undo it. Capitalized repairs
+/// and value adjustments stay whole on the asset they name: the part carries its share of them as a
+/// figure of its own (`carried_cost`, the book's own on its finance-book row) and the asset the same
+/// amount negative, so the two still add up to exactly what the one was.
 pub(crate) async fn split(k: &Kernel, ctx: &Ctx, tx: &mut Tx, asset: Uuid, qty: i64) -> Result<Doc> {
     let (mut doc, old) = open(k, ctx, tx, asset).await?;
     in_service(&doc)?;
@@ -635,9 +650,6 @@ pub(crate) async fn split(k: &Kernel, ctx: &Ctx, tx: &mut Tx, asset: Uuid, qty: 
         return Err(Error::field("split_qty", format!("must be from 1 to {}", units - 1)));
     }
     let (repairs, adjustments, by_book) = changes(tx, ctx.tenant, asset).await?;
-    if !repairs.is_zero() || !adjustments.is_zero() || by_book.values().any(|v| !v.is_zero()) {
-        return Err(Error::invalid(format!("a capitalized repair or a value adjustment changed asset {}'s value; an asset is split only before", named(&doc))));
-    }
     let co = company(k, ctx, tx, id(&doc, "company").unwrap_or_default()).await?;
     let part = |v: Decimal| schedule::round(v * Decimal::from(qty) / Decimal::from(units), co.precision);
     // Moves the split-off share of `field` from `from` to `to`.
@@ -654,6 +666,11 @@ pub(crate) async fn split(k: &Kernel, ctx: &Ctx, tx: &mut Tx, asset: Uuid, qty: 
     for f in ["gross_purchase_amount", "opening_accumulated_depreciation", "salvage_value"] {
         divide(&mut doc, &mut new, f);
     }
+    // The share of the documents that changed the value, and of what an earlier split carried.
+    let common = part(repairs + adjustments + d(&doc, "carried_cost"));
+    set(&mut new, "carried_cost", money(common));
+    let carried_before = d(&doc, "carried_cost");
+    set(&mut doc, "carried_cost", money(carried_before - common));
     // Units (usage, the estimate) are not money: their share to nine places, the rest kept.
     let share_units = |from: &mut Doc, to: &mut Doc, field: &str| {
         if from.get(field).is_some_and(|v| !v.is_null()) {
@@ -674,6 +691,12 @@ pub(crate) async fn split(k: &Kernel, ctx: &Ctx, tx: &mut Tx, asset: Uuid, qty: 
                 divide(r, &mut c, f);
             }
             share_units(r, &mut c, "units");
+            if t == "finance_books" {
+                let own = id(r, "finance_book").and_then(|bk| by_book.get(&bk)).copied().unwrap_or_default();
+                let taken_here = part(own + d(r, "carried_cost"));
+                set(&mut c, "carried_cost", money(taken_here));
+                set(r, "carried_cost", money(d(r, "carried_cost") - taken_here));
+            }
             taken.push(c);
         }
         set(&mut doc, t, Value::Array(kept.into_iter().map(Value::Object).collect()));
@@ -687,7 +710,10 @@ pub(crate) async fn split(k: &Kernel, ctx: &Ctx, tx: &mut Tx, asset: Uuid, qty: 
                 let all = before.get(&bk).copied().unwrap_or_default();
                 if split_off { part(all) } else { all - part(all) }
             } else {
-                (d(x, "gross_purchase_amount") - accumulated(x, bk) - d(&seen, "salvage_value")).max(Decimal::ZERO)
+                // The documents count on the asset they name, never on the part.
+                let documents = if split_off { Decimal::ZERO } else { repairs + adjustments + bk.and_then(|b| by_book.get(&b)).copied().unwrap_or_default() };
+                let cost = d(x, "gross_purchase_amount") + documents + carried(x, bk);
+                (cost - accumulated(x, bk) - d(&seen, "salvage_value")).max(Decimal::ZERO)
             };
             let mut list = rows_in(x, bk);
             let Some(i) = list.iter().rposition(|r| !b(r, "booked")) else { continue };
@@ -704,6 +730,8 @@ pub(crate) async fn split(k: &Kernel, ctx: &Ctx, tx: &mut Tx, asset: Uuid, qty: 
         }
     }
     set(&mut new, "id", Uuid::now_v7().to_string());
+    // The invoice lines added to the asset stay with it as its history; their cost was divided above.
+    set(&mut new, "additional_purchases", json!([]));
     set(&mut new, "asset_quantity", qty);
     set(&mut new, "split_from", asset.to_string());
     set(&mut new, "version", 1);
@@ -718,6 +746,145 @@ pub(crate) async fn split(k: &Kernel, ctx: &Ctx, tx: &mut Tx, asset: Uuid, qty: 
     store::insert_row(tx, &ctx.schema, &ent, ctx.tenant, &new).await?;
     save(k, ctx, tx, doc, &old, None).await?;
     Ok(new)
+}
+
+/// The draft of the asset another company continues `a` as, after `a` was depreciated up to its
+/// transfer by disposal `disposal` (`snapshot`: the rows that cut removed): its cost (`cost`) is
+/// what `a` was carried at, its opening depreciation what was booked (`accumulated`, and in each
+/// finance book cost less that book's net book value, `book_values`), its plan the periods left,
+/// from the first row the cut removed, over whole periods. Units of production continue with the
+/// units not yet used, a manual plan with the rows removed less what was booked of the running one.
+/// The caller sets the company, location and cost center; the table's percents (with which the
+/// draft is drafted again) are in the second value, the asset's then each finance book's, to be set
+/// once the draft is saved.
+pub(crate) fn continued(a: &Doc, snapshot: &Value, disposal: Uuid, cost: Decimal, accumulated: Decimal, book_values: &HashMap<Uuid, Decimal>) -> (Doc, Value) {
+    let removed = |bk: Book| -> Vec<Doc> {
+        let list = match bk {
+            None => snapshot["schedule"].clone(),
+            Some(b) => snapshot["books"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|x| x["finance_book"] == json!(b.to_string()))
+                .map(|x| x["rows"].clone())
+                .unwrap_or_default(),
+        };
+        list.as_array().into_iter().flatten().filter_map(|r| r.as_object().cloned()).collect()
+    };
+    // Periods behind and the first date ahead: at least one period is left while anything is.
+    let ahead = |bk: Book| -> (i64, Value) {
+        let seen = as_in(a, bk);
+        let periods = int(&seen, "total_number_of_depreciations");
+        let booked = rows_in(a, bk).iter().filter(|r| b(r, "booked") && id(r, "disposal").is_none()).count() as i64;
+        let behind = int(&seen, "opening_number_of_booked_depreciations") + booked;
+        match removed(bk).first().and_then(|r| r.get("schedule_date").cloned()) {
+            Some(next) => (behind.min(periods - 1).max(0), next),
+            None => (periods, Value::Null),
+        }
+    };
+    let mut new = Doc::new();
+    for f in [
+        "asset_name",
+        "item",
+        "asset_category",
+        "asset_quantity",
+        "serial_number",
+        "manufacturer",
+        "model_number",
+        "warranty_expiry_date",
+        "end_of_life_date",
+        "purchase_date",
+        "available_for_use_date",
+        "description",
+        "calculate_depreciation",
+        "depreciation_method",
+        "total_number_of_depreciations",
+        "frequency_of_depreciation",
+        "rate_of_depreciation",
+        "start_convention",
+        "salvage_value",
+        "depreciation_table",
+        "usage_unit",
+    ] {
+        if let Some(v) = a.get(f).filter(|v| !v.is_null()) {
+            new.insert(f.into(), v.clone());
+        }
+    }
+    // What is left is spread over whole periods.
+    if !matches!(s(a, "start_convention"), None | Some("Full First Period")) {
+        new.insert("start_convention".into(), json!("Full First Period"));
+    }
+    let (behind, next) = ahead(None);
+    new.insert("is_existing_asset".into(), json!(true));
+    new.insert("gross_purchase_amount".into(), money(cost));
+    new.insert("opening_accumulated_depreciation".into(), money(accumulated));
+    new.insert("opening_number_of_booked_depreciations".into(), json!(behind));
+    new.insert("depreciation_start_date".into(), next);
+    match s(a, "depreciation_method") {
+        Some("Units of Production") => {
+            let used: Decimal = rows_in(a, None).iter().filter(|r| b(r, "booked")).map(|r| d(r, "units")).sum();
+            new.insert("total_estimated_units".into(), json!((d(a, "total_estimated_units") - used).max(Decimal::ZERO).normalize().to_string()));
+        }
+        Some("Manual") => {
+            let running = rows_in(a, None).iter().filter(|r| id(r, "disposal") == Some(disposal)).map(|r| d(r, "depreciation_amount")).sum::<Decimal>();
+            let mut list = Vec::new();
+            for (i, r) in removed(None).iter().enumerate() {
+                let amount = d(r, "depreciation_amount") - if i == 0 { running } else { Decimal::ZERO };
+                if amount > Decimal::ZERO {
+                    list.push(json!({"schedule_date": r.get("schedule_date"), "depreciation_amount": money(amount)}));
+                }
+            }
+            new.insert("schedule".into(), Value::Array(list));
+        }
+        _ => {}
+    }
+    let mut percents = json!({"asset": a.get("table_percents").cloned().unwrap_or(Value::Null), "books": {}});
+    let mut list = Vec::new();
+    for r in rows(a, "finance_books") {
+        let Some(bk) = id(&r, "finance_book") else { continue };
+        let mut row = Doc::new();
+        row.insert("finance_book".into(), json!(bk.to_string()));
+        for f in BOOK_FIELDS.iter().filter(|f| {
+            !["opening_accumulated_depreciation", "opening_number_of_booked_depreciations", "depreciation_start_date", "table_percents"].contains(f)
+        }) {
+            if let Some(v) = r.get(*f).filter(|v| !v.is_null()) {
+                row.insert(f.to_string(), v.clone());
+            }
+        }
+        if row.contains_key("start_convention") && !matches!(s(&r, "start_convention"), Some("Full First Period")) {
+            row.insert("start_convention".into(), json!("Full First Period"));
+        }
+        let (behind, next) = ahead(Some(bk));
+        let value = book_values.get(&bk).copied().unwrap_or_default();
+        row.insert("opening_accumulated_depreciation".into(), money(cost - value));
+        row.insert("opening_number_of_booked_depreciations".into(), json!(behind));
+        row.insert("depreciation_start_date".into(), next);
+        percents["books"][bk.to_string()] = r.get("table_percents").cloned().unwrap_or(Value::Null);
+        list.push(Value::Object(row));
+    }
+    new.insert("finance_books".into(), Value::Array(list));
+    (new, percents)
+}
+
+/// Refuses to undo a capitalized repair or value adjustment (`document`) on `asset` once an asset
+/// split off after it carries its share: undone, the two would no longer add up.
+pub(crate) async fn refuse_if_shared(tx: &mut Tx, tenant: Uuid, asset: Uuid, document: Uuid) -> Result<()> {
+    let part: Option<String> = sqlx::query_scalar(
+        "select coalesce(s.number, s.id::text) from e_asset s where s.tenant_id = $1 and s.split_from = $2 \
+         and s.created_at > (select created_at from e_asset_value_adjustment where tenant_id = $1 and id = $3 \
+         union all select created_at from e_asset_repair where tenant_id = $1 and id = $3) \
+         and (coalesce(s.carried_cost, 0) <> 0 or exists (select 1 from e_asset__finance_books fb where fb.tenant_id = s.tenant_id \
+         and fb.parent_id = s.id and coalesce(fb.carried_cost, 0) <> 0)) order by s.created_at limit 1",
+    )
+    .bind(tenant)
+    .bind(asset)
+    .bind(document)
+    .fetch_optional(&mut **tx)
+    .await?;
+    match part {
+        Some(n) => Err(Error::invalid(format!("asset {n} was split off after this and carries its share; it cannot be undone"))),
+        None => Ok(()),
+    }
 }
 
 /// Units used in a period, from an action's parameter: a decimal of 0 or more, at most nine places.
@@ -925,8 +1092,9 @@ async fn defaults(hc: &mut HookCtx<'_>, doc: &mut Doc) -> Result<()> {
             }
         }
     }
-    // A table's percents are copied while the asset is a draft: one edited later moves no submitted plan.
-    if b(doc, "calculate_depreciation") {
+    // A table's percents are copied while the asset is a draft: one edited later moves no submitted plan
+    // (an asset continued from another company keeps the percents it came with).
+    if b(doc, "calculate_depreciation") && id(doc, "transferred_from").is_none() {
         if s(doc, "depreciation_method") == Some("Table")
             && let Some(t) = id(doc, "depreciation_table")
         {
@@ -1037,29 +1205,122 @@ fn preview(doc: &mut Doc, precision: u32) {
 /// asset's fixed asset account, on its available-for-use date.
 async fn capitalize(hc: &mut HookCtx<'_>, doc: &Doc) -> Result<()> {
     let (Some(pi), Some(line)) = (id(doc, "purchase_invoice"), id(doc, "purchase_invoice_item")) else { return Ok(()) };
-    let inv = get(hc.kernel, hc.ctx, hc.tx, "PurchaseInvoice", pi).await?;
-    if inv.get("docstatus").and_then(Value::as_i64) != Some(1) {
-        return Err(Error::field("purchase_invoice", format!("purchase invoice {} is not submitted", named(&inv))));
+    // The first line carries what the additional purchases did not add.
+    let added = rows(doc, "additional_purchases");
+    let mut lines = vec![(pi, line, d(doc, "gross_purchase_amount") - added.iter().map(|r| d(r, "amount")).sum::<Decimal>())];
+    for r in &added {
+        if let (Some(pi), Some(line)) = (id(r, "purchase_invoice"), id(r, "purchase_invoice_item")) {
+            lines.push((pi, line, d(r, "amount")));
+        }
     }
-    let row =
-        rows(&inv, "items").into_iter().find(|r| id(r, "id") == Some(line)).ok_or_else(|| Error::invalid("the purchase invoice line of this asset is gone"))?;
-    let booked_to = id(&row, "expense_account").ok_or_else(|| Error::invalid("the purchase invoice line has no account"))?;
     let fixed_asset = id(doc, "fixed_asset_account").ok_or_else(|| Error::internal("asset without fixed asset account"))?;
-    if booked_to == fixed_asset {
+    let co = company(hc.kernel, hc.ctx, hc.tx, id(doc, "company").unwrap_or_default()).await?;
+    let cc = id(doc, "cost_center");
+    let mut moved = Vec::new();
+    for (pi, line, amount) in lines {
+        let inv = get(hc.kernel, hc.ctx, hc.tx, "PurchaseInvoice", pi).await?;
+        if inv.get("docstatus").and_then(Value::as_i64) != Some(1) {
+            return Err(Error::field("purchase_invoice", format!("purchase invoice {} is not submitted", named(&inv))));
+        }
+        let row = rows(&inv, "items")
+            .into_iter()
+            .find(|r| id(r, "id") == Some(line))
+            .ok_or_else(|| Error::invalid("the purchase invoice line of this asset is gone"))?;
+        let booked_to = id(&row, "expense_account").ok_or_else(|| Error::invalid("the purchase invoice line has no account"))?;
+        if booked_to != fixed_asset && !amount.is_zero() {
+            moved.push(Line::new(fixed_asset, amount, &co.currency_code).cost_center(cc).remarks("Capitalized"));
+            moved.push(Line::new(booked_to, -amount, &co.currency_code).cost_center(cc).remarks("Capitalized"));
+        }
+    }
+    if moved.is_empty() {
         return Ok(());
     }
     let asset = id(doc, "id").ok_or_else(|| Error::internal("asset without id"))?;
-    let co = company(hc.kernel, hc.ctx, hc.tx, id(doc, "company").unwrap_or_default()).await?;
     let on = day(doc, "available_for_use_date").ok_or_else(|| Error::field("available_for_use_date", "is required"))?;
-    let amount = d(doc, "gross_purchase_amount");
-    let cc = id(doc, "cost_center");
     let mut entry = Entry::new(co.id, on, "Asset", asset, s(doc, "number").map(str::to_string));
     entry.memo = Some(format!("Capitalization of {} {}", named(doc), s(doc, "asset_name").unwrap_or_default()));
-    entry.lines = vec![
-        Line::new(fixed_asset, amount, &co.currency_code).cost_center(cc).remarks("Capitalized"),
-        Line::new(booked_to, -amount, &co.currency_code).cost_center(cc).remarks("Capitalized"),
-    ];
+    entry.lines = moved;
     ledger::post(hc.tx, hc.ctx, entry, co.precision).await?;
+    Ok(())
+}
+
+/// Adds an invoice line's cost (`line`, of submitted invoice `invoice`) to an asset that exists, in
+/// the invoice's submit: a draft's cost grows with it (and is moved out of capital work in progress
+/// when the asset is submitted); an asset in service books what is due by the invoice's date, then
+/// spreads the cost over the periods left. Kept as a row of the asset's additional purchases.
+pub(crate) async fn add_purchase(k: &Kernel, ctx: &Ctx, tx: &mut Tx, asset: Uuid, invoice: &Doc, line: &Doc, precision: u32) -> Result<()> {
+    let (mut doc, old) = open(k, ctx, tx, asset).await?;
+    let line_id = s(line, "id").unwrap_or_default().to_string();
+    let mut added = rows(&doc, "additional_purchases");
+    if added.iter().any(|r| s(r, "purchase_invoice_item") == Some(line_id.as_str())) {
+        return Err(Error::internal(format!("this invoice line is already part of asset {}", named(&doc))));
+    }
+    let amount = d(line, "base_net_amount");
+    let on = day(invoice, "posting_date").ok_or_else(|| Error::field("posting_date", "is required"))?;
+    let mut row =
+        obj(json!({"id": Uuid::now_v7().to_string(), "purchase_invoice": invoice.get("id"), "purchase_invoice_item": line_id, "amount": money(amount),
+                             "added_on": on.to_string(), "in_service": false, "units_then": int(&doc, "asset_quantity")}));
+    let gross = d(&doc, "gross_purchase_amount") + amount;
+    match doc.get("docstatus").and_then(Value::as_i64) {
+        Some(0) => {
+            // A new row of a draft gets its id from the save.
+            row.remove("id");
+            added.push(row);
+            let mut patch = Doc::new();
+            patch.insert("gross_purchase_amount".into(), money(gross));
+            patch.insert("additional_purchases".into(), Value::Array(added.into_iter().map(Value::Object).collect()));
+            k.update_tx(&elevated(ctx), tx, "Asset", asset, patch, None).await?;
+            Ok(())
+        }
+        _ => {
+            in_service(&doc)?;
+            if id(line, "expense_account") != id(&doc, "fixed_asset_account") {
+                return Err(Error::invalid(format!("asset {} went into service meanwhile; submit the invoice again", named(&doc))));
+            }
+            book_until(k, ctx, tx, &mut doc, on).await?;
+            set(&mut row, "in_service", true);
+            added.push(row);
+            set(&mut doc, "additional_purchases", Value::Array(added.into_iter().map(Value::Object).collect()));
+            set(&mut doc, "gross_purchase_amount", money(gross));
+            replan(tx, ctx, &mut doc, amount, precision).await?;
+            save(k, ctx, tx, doc, &old, None).await?;
+            Ok(())
+        }
+    }
+}
+
+/// Takes back what a cancelled invoice (`invoice`) added to an asset: its rows go, the cost falls
+/// by them, and an asset in service spreads what is left again.
+pub(crate) async fn take_purchase(k: &Kernel, ctx: &Ctx, tx: &mut Tx, asset: Uuid, invoice: Uuid, precision: u32) -> Result<()> {
+    let (mut doc, old) = open(k, ctx, tx, asset).await?;
+    let (gone, kept): (Vec<Doc>, Vec<Doc>) = rows(&doc, "additional_purchases").into_iter().partition(|r| id(r, "purchase_invoice") == Some(invoice));
+    let amount: Decimal = gone.iter().map(|r| d(r, "amount")).sum();
+    if gone.is_empty() {
+        return Ok(());
+    }
+    let gross = d(&doc, "gross_purchase_amount") - amount;
+    let kept = Value::Array(kept.into_iter().map(Value::Object).collect());
+    match doc.get("docstatus").and_then(Value::as_i64) {
+        Some(0) => {
+            let mut patch = Doc::new();
+            patch.insert("gross_purchase_amount".into(), money(gross));
+            patch.insert("additional_purchases".into(), kept);
+            k.update_tx(&elevated(ctx), tx, "Asset", asset, patch, None).await?;
+        }
+        _ => {
+            if id(&doc, "disposal").is_some() {
+                return Err(Error::invalid(format!(
+                    "asset {} was {}; cancel its disposal first",
+                    named(&doc),
+                    s(&doc, "status").unwrap_or("disposed of").to_lowercase()
+                )));
+            }
+            set(&mut doc, "additional_purchases", kept);
+            set(&mut doc, "gross_purchase_amount", money(gross));
+            replan(tx, ctx, &mut doc, -amount, precision).await?;
+            save(k, ctx, tx, doc, &old, None).await?;
+        }
+    }
     Ok(())
 }
 
@@ -1170,9 +1431,10 @@ impl DocHook for AssetHook {
         if errors.is_empty() { Ok(()) } else { Err(Error::Validation(errors)) }
     }
 
-    async fn after_save(&self, _hc: &mut HookCtx<'_>, doc: &Doc, old: Option<&Doc>) -> Result<()> {
-        // What the purchase invoice booked is what the asset carries.
-        if let Some(old) = old.filter(|o| id(o, "purchase_invoice").is_some()) {
+    async fn after_save(&self, hc: &mut HookCtx<'_>, doc: &Doc, old: Option<&Doc>) -> Result<()> {
+        // What the purchase invoice booked is what the asset carries (its later invoices add through
+        // the engine).
+        if let Some(old) = old.filter(|o| id(o, "purchase_invoice").is_some() && !hc.ctx.is_system) {
             for f in ["gross_purchase_amount", "asset_quantity", "company", "item", "purchase_date"] {
                 if old.get(f) != doc.get(f) {
                     return Err(Error::field(f, "comes from the purchase invoice and cannot be changed"));
@@ -1313,6 +1575,12 @@ impl DocHook for AssetHook {
                     "this asset carries part of purchase invoice {}; submit it, or cancel the invoice to remove its assets",
                     named(&inv)
                 )));
+            }
+        }
+        for pi in rows(doc, "additional_purchases").iter().filter_map(|r| id(r, "purchase_invoice")) {
+            let inv = get(hc.kernel, hc.ctx, hc.tx, "PurchaseInvoice", pi).await?;
+            if inv.get("docstatus").and_then(Value::as_i64) == Some(1) {
+                return Err(Error::invalid(format!("this asset carries purchase invoice {}; cancel that invoice first", named(&inv))));
             }
         }
         Ok(())

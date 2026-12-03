@@ -1,5 +1,5 @@
 package: assets_ops
-version: 0.1.0
+version: 0.2.0
 label: Equipment Maintenance
 description: Lockout, meter and condition triggers, failure codes, calibration and return to service
 depends: [assets, ops]
@@ -11,6 +11,24 @@ modules:
     icon: wrench
     order: 62
     items: [MaintenanceRequest, EquipmentLockout, AssetMeter, ConditionRule, CalibrationRecord, FailureCode]
+
+overlays:
+  - entity: Device
+    ops:
+      - op: add_action
+        action:
+          name: lock_out
+          label: Lock Out
+          permission: read
+          params:
+            - {name: reason, label: Why, type: data, required: true}
+            - {name: permit, label: Work Permit, type: data}
+            - {name: request, label: Maintenance Request, type: link, to: MaintenanceRequest}
+          contract:
+            agent: {money: false, destructive: false, decides: false}
+            effect: transactional_action
+            returns: {type: object, properties: {id: {type: string, format: uuid, "x-ferrum-link": EquipmentLockout}}}
+            completion: "The equipment is in maintenance and a lockout records who locked it out and why; nothing can be sent to it until someone with the return to service authority returns it"
 
 roles:
   - name: Maintenance Technician
