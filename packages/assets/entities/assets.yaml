@@ -63,6 +63,7 @@
   kind: master
   module: assets
   title_field: table_name
+  agent: {money: false, decides: false, sends: false}
   description: "The percent of what is depreciable for each year of life. The years run 1, 2, 3 … and the percents total 100. A table carries its own convention: a half-year table has one more row than the life."
   fields:
     - {name: table_name, type: data, required: true, unique: true, in_list: true}
@@ -227,6 +228,7 @@
         - {name: period_end, label: Period Ending, type: date, required: true, description: "The last day of the period the units were used in"}
         - {name: units, label: Units Used, type: data, required: true, description: "A decimal number, 0 or more; 0 takes the period's usage back"}
       contract:
+        agent: {money: false, destructive: false, decides: false}
         effect: transactional_action
         returns: {type: object, properties: {schedule_date: {type: string, format: date}, units: {type: string}, depreciation_amount: {type: string}, units_left: {type: string}}}
         completion: "The asset's plan holds one unbooked row for the period with these units and the depreciation they earn, in each book that depreciates by use; the upkeep books it once its date is due"

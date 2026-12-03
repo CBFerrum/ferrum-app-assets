@@ -77,6 +77,7 @@
         - {name: failure_code, label: Failure Code, type: link, to: FailureCode}
         - {name: root_cause, label: Root Cause, type: text}
       contract:
+        agent: {money: false, destructive: false, decides: false}
         effect: transactional_action
         returns: {type: object, properties: {repaired: {type: boolean}}}
         completion: "The request is Repaired with what was done; this restarts nothing: a lockout on the equipment stays until it is returned to service"
@@ -118,6 +119,7 @@
       params:
         - {name: note, label: What You Checked, type: text, required: true}
       contract:
+        agent: {money: false, destructive: false, decides: true}
         effect: transactional_action
         returns: {type: object, properties: {returned: {type: boolean}}}
         completion: "The lockout is Returned by someone other than who locked it out, after the work was recorded as done; the equipment is active again unless another lockout holds it"
