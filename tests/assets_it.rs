@@ -178,8 +178,16 @@ fn assets_end_to_end() {
 
 async fn scenario() {
     let url = std::env::var("FERRUM_ASSETS_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_assets_test".into());
-    let db = Db::connect(DbConfig { url, max_connections: 10, ..Default::default() }).await.expect("connect");
-    sqlx::raw_sql("drop schema if exists public cascade; create schema public;").execute(&db.pool).await.expect("reset");
+    let db = Db::connect(DbConfig { url: url.clone(), max_connections: 10, ..Default::default() }).await.expect("connect");
+    sqlx::raw_sql("drop schema if exists vault cascade; drop schema if exists public cascade; create schema public;").execute(&db.pool).await.expect("reset");
+    // The vault, opened as a server opens it (its credential slot, from the address's password), once migrated.
+    let opener = ferrum_kernel::vault::Opener {
+        database_url: url,
+        file: "/nonexistent/root.key".into(),
+        kdf: ferrum_kernel::vault::Kdf { m_kib: 64, t: 1, p: 1 },
+        ..Default::default()
+    };
+    ferrum_kernel::vault::open(&db, opener, false).await.expect("the vault");
     let mut packages = ferrum_domain::packages().expect("platform packages");
     packages.extend(ferrum_ops::packages().expect("ops"));
     packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
@@ -191,7 +199,10 @@ async fn scenario() {
     for source in ferrum_app_erp::reports() {
         ferrum_domain::reports::add_source(source);
     }
-    ferrum_app_assets::register(&mut hooks);
+    // As the server registers it, with its own vault handle; the packages it owns are what its `uses` of ERP's
+    // operations are judged by.
+    hooks.app("assets", &[], ferrum_app_assets::register);
+    hooks.own("assets", &["assets".to_string(), "assets_ops".to_string(), "assets_us".to_string()]);
     for source in ferrum_app_assets::reports() {
         ferrum_domain::reports::add_source(source);
     }

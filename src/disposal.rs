@@ -9,10 +9,10 @@
 //! and the difference — proceeds less net book value — to the gain/loss account.
 
 use crate::asset::{self, day, in_service};
+use crate::ledger::{self, Entry, Line};
 use crate::setup;
 use crate::{check_places, installed, int, named, schedule};
 use async_trait::async_trait;
-use ferrum_app_erp::ledger::{self, Entry, Line};
 use ferrum_domain::flow::create_for_user;
 use ferrum_domain::flow::created;
 use ferrum_domain::util::{b, company, d, elevated, get, id, money, rows, s, set, sys};
@@ -208,7 +208,7 @@ impl DocHook for DisposalHook {
                 "Loss on disposal"
             }));
         }
-        ledger::post(hc.tx, hc.ctx, entry, co.precision).await?;
+        ledger::post(hc, entry, format!("post:{me}:out:common")).await?;
         // A finance book that kept its own depreciation (or value) leaves the difference from the
         // common books on its accounts: its own entry clears it into its gain or loss.
         let mut book_values = Vec::new();
@@ -239,7 +239,7 @@ impl DocHook for DisposalHook {
                 entry.lines.push(Line::new(other, -more_gain, &co.currency_code).cost_center(cc).remarks(memo.clone()));
             }
             if !entry.lines.is_empty() {
-                ledger::post(hc.tx, hc.ctx, entry, co.precision).await?;
+                ledger::post(hc, entry, format!("post:{me}:out:{bk}")).await?;
             }
             let book_gain = if transfer.is_some() { Decimal::ZERO } else { proceeds - value_in };
             book_values.push(json!({"finance_book": bk.to_string(), "net_book_value": money(value_in), "gain_or_loss": money(book_gain)}));
@@ -300,7 +300,10 @@ impl DocHook for DisposalHook {
         }
         let (mut current, old) = asset::open(hc.kernel, hc.ctx, hc.tx, a).await?;
         let co = company(hc.kernel, hc.ctx, hc.tx, id(&current, "company").unwrap_or_default()).await?;
-        ledger::reverse(hc.tx, hc.ctx, "AssetDisposal", me, hc.ctx.today(), co.precision).await?;
+        ledger::reverse(hc, co.id, "AssetDisposal", me).await?;
+        if let Some(to) = id(doc, "to_company") {
+            ledger::reverse(hc, to, "AssetDisposal", me).await?;
+        }
         let snapshot = doc.get("schedule_snapshot").cloned().unwrap_or(Value::Null);
         asset::restore_after_disposal(hc.kernel, hc.ctx, hc.tx, &mut current, me, &snapshot).await?;
         set(&mut current, "disposal", Value::Null);
@@ -445,7 +448,7 @@ async fn transfer_in(
         entry.lines.push(Line::new(acc, -accumulated, &co.currency_code).cost_center(cc).remarks(memo.clone()));
     }
     entry.lines.push(Line::new(theirs, -value, &co.currency_code).cost_center(cc).remarks(memo.clone()));
-    ledger::post(hc.tx, hc.ctx, entry, co.precision).await?;
+    ledger::post(hc, entry, format!("post:{me}:in:common")).await?;
     // A finance book that kept its own value: the mirror of the sending book's entry.
     for (bk, value_in) in values_in {
         let delta = value - *value_in;
@@ -461,7 +464,7 @@ async fn transfer_in(
         entry.finance_book = Some(*bk);
         entry.lines.push(Line::new(acc, -delta, &co.currency_code).cost_center(cc).remarks(memo.clone()));
         entry.lines.push(Line::new(theirs, delta, &co.currency_code).cost_center(cc).remarks(memo.clone()));
-        ledger::post(hc.tx, hc.ctx, entry, co.precision).await?;
+        ledger::post(hc, entry, format!("post:{me}:in:{bk}")).await?;
     }
     Ok(new)
 }

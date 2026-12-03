@@ -11,6 +11,8 @@
 
 mod asset;
 mod disposal;
+mod keys;
+mod ledger;
 mod maintenance;
 mod movement;
 pub mod ops;
@@ -50,7 +52,9 @@ pub fn register(h: &mut HookRegistry) {
         .register("Device", Arc::new(ops::OpsHook))
         .register("EquipmentLockout", Arc::new(ops::OpsHook))
         .register("MaintenanceRequest", Arc::new(ops::OpsHook));
-    h.add_site("assets_ops", Arc::new(ops::MaintenanceSite));
+    let site: Arc<dyn ferrum_kernel::Site> = Arc::new(ops::MaintenanceSite);
+    keys::remember(&site, h.vault());
+    h.add_site("assets_ops", site);
 }
 
 /// The manifest of the connector app with Operations (`connectors/ops/app.yaml`): its package is

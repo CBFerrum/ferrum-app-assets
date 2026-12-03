@@ -5,12 +5,12 @@
 //! Engine changes load the submitted asset with a row lock (`open`), change it in memory and
 //! write the difference back (`save`), so every change to one asset is serialized.
 
+use crate::ledger::{self, Entry, Line};
 use crate::schedule::{self, Convention, Method, Plan};
 use crate::setup;
 use crate::{check_places, installed, int, named};
 use async_trait::async_trait;
 use chrono::NaiveDate;
-use ferrum_app_erp::ledger::{self, Entry, Line};
 use ferrum_domain::util::{b, company, d, elevated, get, id, money, rows, s, set, sys};
 use ferrum_kernel::value::parse_date;
 use ferrum_kernel::{Ctx, Doc, DocHook, Error, FieldError, HookCtx, Kernel, Result, Tx, store};
@@ -1240,7 +1240,7 @@ async fn capitalize(hc: &mut HookCtx<'_>, doc: &Doc) -> Result<()> {
     let mut entry = Entry::new(co.id, on, "Asset", asset, s(doc, "number").map(str::to_string));
     entry.memo = Some(format!("Capitalization of {} {}", named(doc), s(doc, "asset_name").unwrap_or_default()));
     entry.lines = moved;
-    ledger::post(hc.tx, hc.ctx, entry, co.precision).await?;
+    ledger::post(hc, entry, format!("post:{asset}:capitalize")).await?;
     Ok(())
 }
 
@@ -1499,7 +1499,7 @@ impl DocHook for AssetHook {
             }
         }
         let co = company(hc.kernel, hc.ctx, hc.tx, id(doc, "company").unwrap_or_default()).await?;
-        ledger::reverse(hc.tx, hc.ctx, "Asset", asset, hc.ctx.today(), co.precision).await?;
+        ledger::reverse(hc, co.id, "Asset", asset).await?;
         carry_dates(hc.tx, hc.ctx.tenant, &mut current, false).await?;
         save(hc.kernel, hc.ctx, hc.tx, current, &old, None).await?;
         Ok(())

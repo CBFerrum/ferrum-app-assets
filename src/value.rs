@@ -4,10 +4,10 @@
 //! and re-plan the rest of the schedule; cancelling reverses the posting and re-plans again.
 
 use crate::asset::{self, Book, day, in_service};
+use crate::ledger::{self, Entry, Line};
 use crate::setup::check_account;
 use crate::{check_places, named};
 use async_trait::async_trait;
-use ferrum_app_erp::ledger::{self, Entry, Line};
 use ferrum_domain::util::{b, company, d, elevated, get, id, money, rows, s, set, sys};
 use ferrum_kernel::{Doc, DocHook, Error, FieldError, HookCtx, Result};
 use rust_decimal::Decimal;
@@ -59,7 +59,7 @@ async fn post_change(
         Line::new(fixed_asset, amount, &co.currency_code).cost_center(cc).remarks(memo.clone()),
         Line::new(other, -amount, &co.currency_code).cost_center(cc).remarks(memo),
     ];
-    ledger::post(hc.tx, hc.ctx, entry, co.precision).await?;
+    ledger::post(hc, entry, format!("post:{me}:{}", book.map(|b| b.to_string()).unwrap_or_else(|| "common".into()))).await?;
     Ok(())
 }
 
@@ -185,7 +185,7 @@ impl DocHook for AdjustmentHook {
         let a = id(doc, "asset").ok_or_else(|| Error::field("asset", "is required"))?;
         let (mut current, old) = asset::open(hc.kernel, hc.ctx, hc.tx, a).await?;
         let co = company(hc.kernel, hc.ctx, hc.tx, id(&current, "company").unwrap_or_default()).await?;
-        ledger::reverse(hc.tx, hc.ctx, "AssetValueAdjustment", me, hc.ctx.today(), co.precision).await?;
+        ledger::reverse(hc, co.id, "AssetValueAdjustment", me).await?;
         replan(hc, &mut current, id(doc, "finance_book"), -d(doc, "difference_amount"), co.precision).await?;
         asset::save(hc.kernel, hc.ctx, hc.tx, current, &old, None).await?;
         Ok(())
@@ -401,7 +401,7 @@ impl DocHook for RepairHook {
         let me = id(doc, "id").ok_or_else(|| Error::internal("repair without id"))?;
         let (mut current, old) = asset::open(hc.kernel, hc.ctx, hc.tx, a).await?;
         let co = company(hc.kernel, hc.ctx, hc.tx, id(&current, "company").unwrap_or_default()).await?;
-        ledger::reverse(hc.tx, hc.ctx, "AssetRepair", me, hc.ctx.today(), co.precision).await?;
+        ledger::reverse(hc, co.id, "AssetRepair", me).await?;
         asset::extend_life(&mut current, -crate::int(doc, "increase_in_asset_life"))?;
         asset::replan(hc.tx, hc.ctx, &mut current, -repair_total(doc, d(doc, "parts_cost")), co.precision).await?;
         asset::save(hc.kernel, hc.ctx, hc.tx, current, &old, None).await?;

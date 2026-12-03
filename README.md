@@ -357,7 +357,7 @@ and opens maintenance tasks that came due; with the connector, it follows meters
 
 | With | How |
 |---|---|
-| 📒 ERP accounting | Depreciation, revaluation, repairs and disposals are journal entries in ERP's ledger, in its finance books and cost centres, under its period locks |
+| 📒 ERP accounting | Depreciation, revaluation, repairs and disposals are journal entries in ERP's ledger, posted through ERP's ledger operations, in its finance books and cost centres, under its period locks |
 | 🛒 ERP buying | Purchase invoice lines marked Is Fixed Asset draft the assets, through capital work in progress when the category asks |
 | 🧾 ERP selling | A disposal's sales invoice sells the asset and books the gain or loss |
 | 📦 ERP stock | A repair's parts leave stock in one material issue |

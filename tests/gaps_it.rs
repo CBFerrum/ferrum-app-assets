@@ -228,8 +228,16 @@ fn gaps_end_to_end() {
 async fn scenario() {
     let url =
         std::env::var("FERRUM_ASSETS_GAPS_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_assets_gaps_test".into());
-    let db = Db::connect(DbConfig { url, max_connections: 10, ..Default::default() }).await.expect("connect");
-    sqlx::raw_sql("drop schema if exists public cascade; create schema public;").execute(&db.pool).await.expect("reset");
+    let db = Db::connect(DbConfig { url: url.clone(), max_connections: 10, ..Default::default() }).await.expect("connect");
+    sqlx::raw_sql("drop schema if exists vault cascade; drop schema if exists public cascade; create schema public;").execute(&db.pool).await.expect("reset");
+    // The vault, opened as a server opens it (its credential slot, from the address's password), once migrated.
+    let opener = ferrum_kernel::vault::Opener {
+        database_url: url,
+        file: "/nonexistent/root.key".into(),
+        kdf: ferrum_kernel::vault::Kdf { m_kib: 64, t: 1, p: 1 },
+        ..Default::default()
+    };
+    ferrum_kernel::vault::open(&db, opener, false).await.expect("the vault");
     let mut packages = ferrum_domain::packages().expect("platform packages");
     packages.extend(ferrum_ops::packages().expect("ops"));
     packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
@@ -242,7 +250,10 @@ async fn scenario() {
     for source in ferrum_app_erp::reports() {
         ferrum_domain::reports::add_source(source);
     }
-    ferrum_app_assets::register(&mut hooks);
+    // As the server registers it, with its own vault handle; the packages it owns are what its `uses` of ERP's
+    // operations are judged by.
+    hooks.app("assets", &[], ferrum_app_assets::register);
+    hooks.own("assets", &["assets".to_string(), "assets_ops".to_string(), "assets_us".to_string()]);
     for source in ferrum_app_assets::reports() {
         ferrum_domain::reports::add_source(source);
     }
@@ -337,6 +348,9 @@ async fn scenario() {
     let auditor = auditor(&t).await;
     a_report_refuses_grouping_by_a_field_the_caller_cannot_read(&t, &s, &auditor).await;
     a_report_leaves_out_columns_the_caller_cannot_read(&t, &s, &auditor).await;
+    the_ledger_is_reached_through_erps_operations(&t, &s, &tr).await;
+    a_posting_erp_refuses_stops_the_submit_with_erps_words(&t, &s, &tr).await;
+    a_person_cannot_post_for_assets_directly(&t, &s, &tr).await;
 }
 
 /// An asset already in the books, from `json` over the setup's defaults.
@@ -1511,4 +1525,181 @@ async fn a_report_leaves_out_columns_the_caller_cannot_read(t: &T, s: &Setup, au
     assert!(theirs["rows"].as_array().unwrap().iter().all(|r| r.get("location").is_none() && r.get("custodian").is_none()), "no value of a column left out");
     let mine = register(t, &t.admin, s, &[]).await.expect("the register");
     assert!(names(&mine).contains(&"location".to_string()) && names(&mine).contains(&"custodian".to_string()), "{mine}");
+}
+
+// assets-interapp: every posting and reversal goes through ERP's ledger operations (`accounting.company.post_entry`,
+// `reverse_entries`) with Assets's own key; ERP's code is not compiled into the app.
+
+/// The receipts of Assets's calls of `capability` whose key starts `assets:{prefix}`: (key, result).
+async fn receipts(t: &T, capability: &str, prefix: &str) -> Vec<(String, Value)> {
+    let mut tx = t.k.db.tenant_tx(t.tenant).await.unwrap();
+    sqlx::query_as("select effect_key, result from logic_effect where tenant_id = $1 and capability = $2 and starts_with(effect_key, $3) order by effect_key")
+        .bind(t.tenant)
+        .bind(capability)
+        .bind(format!("assets:{prefix}"))
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap()
+}
+
+/// Debit minus credit on `account` in the common books (entries of no finance book), from every source.
+async fn common_balance(t: &T, account: Uuid) -> Decimal {
+    let mut tx = t.k.db.tenant_tx(t.tenant).await.unwrap();
+    sqlx::query_scalar(
+        "select coalesce(sum(l.debit - l.credit), 0) from journal_line l join journal_entry e on e.tenant_id = l.tenant_id and e.id = l.entry_id \
+         where l.tenant_id = $1 and l.account_id = $2 and e.finance_book_id is null",
+    )
+    .bind(t.tenant)
+    .bind(account)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap()
+}
+
+/// Entries (originals and reversals) a record has in the ledger.
+async fn all_entries(t: &T, source: Uuid) -> i64 {
+    let mut tx = t.k.db.tenant_tx(t.tenant).await.unwrap();
+    sqlx::query_scalar("select count(*) from journal_entry where tenant_id = $1 and source_id = $2")
+        .bind(t.tenant)
+        .bind(source)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+}
+
+/// What a record's entries left on each account they touched, by company.
+async fn left_by_account(t: &T, source: Uuid) -> Vec<(Uuid, Uuid, Decimal)> {
+    let mut tx = t.k.db.tenant_tx(t.tenant).await.unwrap();
+    sqlx::query_as(
+        "select e.company_id, l.account_id, sum(l.debit - l.credit) from journal_line l join journal_entry e on e.tenant_id = l.tenant_id and e.id = l.entry_id \
+         where l.tenant_id = $1 and e.source_id = $2 group by e.company_id, l.account_id order by 1, 2",
+    )
+    .bind(t.tenant)
+    .bind(source)
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap()
+}
+
+fn with_tax_book(s: &Setup) -> Value {
+    json!({"finance_books": [{"finance_book": s.tax.to_string(), "total_number_of_depreciations": 3, "depreciation_start_date": "2023-12-31"}]})
+}
+
+async fn the_ledger_is_reached_through_erps_operations(t: &T, s: &Setup, tr: &Trade) {
+    const POST: &str = "accounting.company.post_entry";
+    const REVERSE: &str = "accounting.company.reverse_entries";
+    let m = machine(t, s, tr, "Planer", with_tax_book(s)).await;
+    let fixed = t.account(s.company, "Plant and Machinery").await;
+    let expenses = t.account(s.company, "Administrative Expenses").await;
+
+    // (a) +500.00 in the tax book alone: one call of ERP's operation, one entry in that book, the common books unmoved.
+    let common_before = common_balance(t, fixed).await;
+    let adj = uid(&t
+        .insert(
+            "AssetValueAdjustment",
+            json!({"asset": m.to_string(), "finance_book": s.tax.to_string(), "adjustment_date": "2023-06-30", "new_asset_value": "12500",
+                   "difference_account": expenses.to_string()}),
+        )
+        .await);
+    t.submit("AssetValueAdjustment", adj).await;
+    assert_eq!(dec(&t.get("AssetValueAdjustment", adj).await["difference_amount"]), n("500"));
+    let posted = receipts(t, POST, &format!("post:{adj}:")).await;
+    assert_eq!(posted.iter().map(|r| r.0.clone()).collect::<Vec<_>>(), vec![format!("assets:post:{adj}:{}", s.tax)], "one call, Assets's key");
+    let mut tx = t.k.db.tenant_tx(t.tenant).await.unwrap();
+    let entries: Vec<(Option<Uuid>, Decimal)> =
+        sqlx::query_as("select finance_book_id, total_debit from journal_entry where tenant_id = $1 and source_id = $2")
+            .bind(t.tenant)
+            .bind(adj)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+    drop(tx);
+    assert_eq!(entries, vec![(Some(s.tax), n("500"))], "one entry, in the tax book");
+    assert_eq!(common_balance(t, fixed).await, common_before, "the common books did not move");
+    t.balanced(s.company, Some(s.tax)).await;
+
+    // (b) The cancel reverses it once, through ERP's operation, in the company it was posted in.
+    t.cancel("AssetValueAdjustment", adj).await;
+    let reversed = receipts(t, REVERSE, &format!("reverse:{adj}:")).await;
+    assert_eq!(reversed.len(), 1, "{reversed:?}");
+    assert_eq!(reversed[0].0, format!("assets:reverse:{adj}:{}", s.company));
+    assert_eq!(reversed[0].1["reversed"], json!(1), "{reversed:?}");
+    assert_eq!(all_entries(t, adj).await, 2, "the entry and its reversal");
+    assert_eq!(t.gl_for(fixed, &[adj]).await, Decimal::ZERO, "netting to nothing");
+    assert_eq!(t.postings(adj).await, 1, "the reversal names its original");
+    t.balanced(s.company, Some(s.tax)).await;
+
+    // (c) A transfer posts in both companies and in the tax book of each; its cancel reverses all of it, asked once
+    // per company.
+    let before_a = common_balance(t, fixed).await;
+    let d = uid(&t.insert("AssetDisposal", transfer(s, tr, m, "2025-06-30")).await);
+    t.submit("AssetDisposal", d).await;
+    let posted: Vec<String> = receipts(t, POST, &format!("post:{d}:")).await.into_iter().map(|r| r.0).collect();
+    let mut want = vec![
+        format!("assets:post:{d}:in:common"),
+        format!("assets:post:{d}:in:{}", s.tax),
+        format!("assets:post:{d}:out:common"),
+        format!("assets:post:{d}:out:{}", s.tax),
+    ];
+    want.sort();
+    assert_eq!(posted, want, "one call per entry, each with its key");
+    let made = t.postings(d).await;
+    assert_eq!(made, 4, "the common entry and the book's own, in each company");
+    let touched = left_by_account(t, d).await;
+    assert!(touched.iter().any(|r| r.0 == s.company) && touched.iter().any(|r| r.0 == tr.b), "{touched:?}");
+    t.cancel("AssetDisposal", d).await;
+    let reversed = receipts(t, REVERSE, &format!("reverse:{d}:")).await;
+    let mut keys: Vec<String> = reversed.iter().map(|r| r.0.clone()).collect();
+    let mut want = vec![format!("assets:reverse:{d}:{}", s.company), format!("assets:reverse:{d}:{}", tr.b)];
+    keys.sort();
+    want.sort();
+    assert_eq!(keys, want, "asked once per company");
+    let total: i64 = reversed.iter().map(|r| r.1["reversed"].as_i64().unwrap_or(0)).sum();
+    assert_eq!(total, made, "every entry the transfer posted is reversed, once");
+    let left = left_by_account(t, d).await;
+    assert_eq!(left.len(), touched.len(), "{left:?}");
+    assert!(left.iter().all(|r| r.2.is_zero()), "every account both companies' entries touched is back where it was: {left:?}");
+    assert_eq!(common_balance(t, fixed).await, before_a);
+    for co in [s.company, tr.b] {
+        t.balanced(co, None).await;
+        t.balanced(co, Some(s.tax)).await;
+    }
+}
+
+/// ERP's refusal stops the submit in ERP's words, and nothing of it stays.
+async fn a_posting_erp_refuses_stops_the_submit_with_erps_words(t: &T, s: &Setup, tr: &Trade) {
+    let m = machine(t, s, tr, "Shaper", with_tax_book(s)).await;
+    // Assets checks the account is a ledger account of the asset's company; ERP alone refuses a receivable account in a
+    // finance book's own entry.
+    let receivable = linked(&t.get("Company", s.company).await, "default_receivable_account");
+    let adj = uid(&t
+        .insert(
+            "AssetValueAdjustment",
+            json!({"asset": m.to_string(), "finance_book": s.tax.to_string(), "adjustment_date": "2023-06-30", "new_asset_value": "12500",
+                   "difference_account": receivable.to_string()}),
+        )
+        .await);
+    let refused = t.k.submit(&t.admin, "AssetValueAdjustment", adj, None).await;
+    assert!(matches!(refused, Err(ref e) if format!("{e:?}").contains("a finance book's entry has no receivable, payable or party line")), "{refused:?}");
+    assert_eq!(t.get("AssetValueAdjustment", adj).await["docstatus"], json!(0), "it stays a draft");
+    assert_eq!(all_entries(t, adj).await, 0, "no entry");
+    assert!(receipts(t, "accounting.company.post_entry", &format!("post:{adj}:")).await.is_empty(), "no receipt");
+}
+
+/// A person, even the administrator, cannot post for Assets's records through ERP's operation.
+async fn a_person_cannot_post_for_assets_directly(t: &T, s: &Setup, tr: &Trade) {
+    let m = machine(t, s, tr, "Jig", json!({})).await;
+    let fixed = t.account(s.company, "Plant and Machinery").await;
+    let lines = json!([{"account": fixed.to_string(), "debit": "1"}, {"account": tr.owed.to_string(), "credit": "1"}]).to_string();
+    let r =
+        t.k.run_action(
+            &t.admin,
+            "Company",
+            s.company,
+            "post_entry",
+            json!({"posting_date": "2025-06-30", "source_entity": "Asset", "source_id": m.to_string(), "lines": lines}),
+        )
+        .await;
+    assert!(matches!(r, Err(ref e) if e.code() == "forbidden"), "{r:?}");
+    assert_eq!(all_entries(t, m).await, 0, "nothing posted");
 }
