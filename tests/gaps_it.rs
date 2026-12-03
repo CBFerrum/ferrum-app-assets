@@ -1293,7 +1293,7 @@ async fn an_invoice_adds_cost_to_an_asset_in_service(t: &T, s: &Setup, by: &Buyi
     assert_eq!(dec(&after["total_asset_cost"]), dec(&before["total_asset_cost"]) + n("2400"));
     assert_eq!(unbooked(&after, None), unbooked(&before, None) + n("2400"), "the rows left carry it");
     assert_eq!(unbooked(&after, None), dec(&after["value_after_depreciation"]) - dec(&after["salvage_value"]), "and end at salvage");
-    let row = &rows(&after, "additional_purchases")[2];
+    let row = rows(&after, "additional_purchases").into_iter().find(|r| r["purchase_invoice"] == json!(pi.to_string())).expect("its row");
     assert_eq!((dec(&row["amount"]), row["in_service"].clone()), (n("2400"), json!(true)));
     let p: HashMap<String, String> =
         [("company", s.company.to_string()), ("as_of", "2026-03-31".to_string())].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
