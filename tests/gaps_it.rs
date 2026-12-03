@@ -1198,8 +1198,15 @@ async fn the_register_follows(t: &T, s: &Setup, tr: &Trade, d: Uuid) {
     let ids = |r: &Value| r["rows"].as_array().unwrap().iter().map(|x| x["asset_id"].clone()).collect::<Vec<_>>();
     assert!(!ids(&register(s.company).await).contains(&a), "gone from the first company");
     assert!(ids(&register(tr.b).await).contains(&b), "in the second");
-    let p: HashMap<String, String> =
-        [("company", s.company.to_string()), ("disposal_type", "Transfer".to_string())].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    let p: HashMap<String, String> = [
+        ("company", s.company.to_string()),
+        ("disposal_type", "Transfer".to_string()),
+        ("from_date", "2025-04-01".to_string()),
+        ("to_date", "2026-03-31".to_string()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
     let out = ferrum_domain::reports::run(&t.k, &t.admin, "asset_disposal_gain_loss", &p).await.expect("disposals");
     let row = out["rows"].as_array().unwrap().iter().find(|r| r["disposal_id"] == json!(d.to_string())).cloned().expect("listed");
     assert_eq!(dec(&row["gain_or_loss"]), Decimal::ZERO);
